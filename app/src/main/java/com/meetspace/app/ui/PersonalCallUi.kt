@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.meetspace.core.media.CallState
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.max
 
 /** UI phases are mapped from authoritative signaling and media state by the call host. */
@@ -85,7 +86,8 @@ private object PersonalCallColors {
 
 /** Native counterpart of personal-call.js/css. Minimizing opens the existing personal thread. */
 @Composable
-fun PersonalCallUi(state: PersonalCallUiState, actions: PersonalCallActions, modifier: Modifier = Modifier) {
+fun PersonalCallUi(state: PersonalCallUiState, actions: PersonalCallActions, modifier: Modifier = Modifier,
+    localMicrophoneLevel: StateFlow<Float>? = null) {
     BackHandler(onBack = actions.minimize)
     Surface(modifier.fillMaxSize().testTag("personal-call-screen"), color = PersonalCallColors.Background,
         contentColor = PersonalCallColors.Foreground) {
@@ -103,7 +105,7 @@ fun PersonalCallUi(state: PersonalCallUiState, actions: PersonalCallActions, mod
                 PersonalCallStage(state, actions, phone,
                     Modifier.fillMaxWidth().then(if (veryShort) Modifier.height(180.dp) else Modifier.weight(1f))
                         .padding(horizontal = if (phone) 12.dp else 24.dp))
-                PersonalCallFooter(state, actions, phone, short)
+                PersonalCallFooter(state, actions, phone, short, localMicrophoneLevel)
             }
         }
     }
@@ -292,7 +294,8 @@ private fun PersonalSelfPreview(state: PersonalCallUiState, switchCamera: () -> 
 }
 
 @Composable
-private fun PersonalCallFooter(state: PersonalCallUiState, actions: PersonalCallActions, phone: Boolean, short: Boolean) {
+private fun PersonalCallFooter(state: PersonalCallUiState, actions: PersonalCallActions, phone: Boolean, short: Boolean,
+    localMicrophoneLevel: StateFlow<Float>?) {
     // A failed media connection can still have an accepted server call/lease to end.
     val terminal = state.phase == PersonalCallUiPhase.ENDED
     val incoming = state.phase == PersonalCallUiPhase.INCOMING
@@ -320,7 +323,8 @@ private fun PersonalCallFooter(state: PersonalCallUiState, actions: PersonalCall
             PersonalCallControl(if (state.media.microphone) "Микрофон" else "Без звука", if (state.media.microphone) CallIcons.Mic else CallIcons.MicOff,
                 "personal-call-microphone", devicesEnabled && !state.media.microphoneBlocked, actions.microphone, state.media.microphone,
                 if (state.media.microphone) "Выключить микрофон" else "Включить микрофон", phone,
-                speaking = state.media.isSpeaking(state.media.participantId), microphoneLevel = state.media.microphoneLevel(state.media.participantId))
+                speaking = state.media.isSpeaking(state.media.participantId), microphoneLevel = state.media.microphoneLevel(state.media.participantId),
+                localMicrophoneLevel = localMicrophoneLevel.takeIf { state.media.canSpeak(state.media.participantId) })
             PersonalCallControl("Камера", if (state.media.camera) CallIcons.Video else CallIcons.VideoOff,
                 "personal-call-camera", devicesEnabled && !state.media.cameraBlocked, actions.camera, state.media.camera,
                 if (state.media.camera) "Выключить камеру" else "Включить камеру", phone)
@@ -342,7 +346,8 @@ private fun PersonalCallFooter(state: PersonalCallUiState, actions: PersonalCall
 
 @Composable
 private fun PersonalCallControl(label: String, icon: ImageVector, tag: String, enabled: Boolean, action: () -> Unit,
-    selected: Boolean?, description: String, phone: Boolean, danger: Boolean = false, accept: Boolean = false, speaking: Boolean = false, microphoneLevel: Float = 0f) {
+    selected: Boolean?, description: String, phone: Boolean, danger: Boolean = false, accept: Boolean = false, speaking: Boolean = false, microphoneLevel: Float = 0f,
+    localMicrophoneLevel: StateFlow<Float>? = null) {
     val background = when { danger -> PersonalCallColors.Danger; accept -> Color(0xFF83CCB6); selected == true -> PersonalCallColors.Selected; else -> PersonalCallColors.Control }
     val border = when { danger -> PersonalCallColors.DangerLine; accept -> Color(0xFF9DE0CC); selected == true -> PersonalCallColors.Selected; else -> PersonalCallColors.ControlLine }
     val foreground = when { danger -> Color.White; accept || selected == true -> PersonalCallColors.SelectedForeground; else -> Color(0xFFADBDD7) }
@@ -355,7 +360,7 @@ private fun PersonalCallControl(label: String, icon: ImageVector, tag: String, e
             .background(background.copy(alpha = if (enabled) 1f else .48f)).border(1.dp, border.copy(alpha = if (enabled) 1f else .48f), RoundedCornerShape(18.dp)),
             contentAlignment = Alignment.Center) {
             if (tag == "personal-call-microphone" && selected == true) MicrophoneLevelIcon(microphoneLevel, enabled,
-                foreground.copy(alpha = if (enabled) 1f else .6f), null, Modifier.size(23.dp).testTag("$tag-icon"))
+                foreground.copy(alpha = if (enabled) 1f else .6f), null, Modifier.size(23.dp).testTag("$tag-icon"), liveLevel = localMicrophoneLevel)
             else Icon(icon, null, Modifier.size(23.dp), tint = foreground.copy(alpha = if (enabled) 1f else .6f))
         }
         Text(label, fontSize = 10.sp, lineHeight = 15.sp, textAlign = TextAlign.Center,

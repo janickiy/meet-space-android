@@ -18,6 +18,37 @@ import org.junit.Test
 
 /** Real Bitmap ownership with the retained editor; no production account or image. */
 class AvatarEditorViewModelTest {
+    @Test fun changingAccountsOrLoggingOutDropsOriginalsButRebindingTheSameAccountKeepsThem() = runBlocking {
+        val owner = withContext(Dispatchers.Main) { owner() }
+        val model = owner.second
+        val source = picture(Color.RED)
+        try {
+            for (next in listOf("other", null)) {
+                withContext(Dispatchers.Main) {
+                    model.bindAccount("account")
+                    model.bind("account|profile")
+                    model.open("account|profile", "Фото профиля", null) { source }
+                }
+                ready(model)
+                val exported = CompletableDeferred<ByteArray>()
+                withContext(Dispatchers.Main) { model.submit("account|profile", 1) { exported.complete(it) } }
+                withTimeout(5000) { exported.await() }.fill(0)
+                withContext(Dispatchers.Main) {
+                    model.acknowledge("account|profile", 2, null, "v1")
+                    model.bindAccount("account")
+                    assertEquals(source.allocationByteCount, model.cachedBytes)
+                    model.open("account|profile", "Фото профиля", "v1") { error("Expected cached image") }
+                    model.bindAccount("account")
+                    assertSame(source, model.state.value?.source)
+                    model.bindAccount(next)
+                    assertNull(model.state.value)
+                    assertEquals(0, model.cachedBytes)
+                    assertFalse("A departing frame can still draw the image", source.isRecycled)
+                }
+            }
+        } finally { withContext(Dispatchers.Main) { owner.first.clear() }; source.recycle() }
+    }
+
     @Test fun acknowledgedOriginalAndCropSurviveClosingButCancelledReplacementDoesNotOverwriteThem() = runBlocking {
         val owner = withContext(Dispatchers.Main) { owner() }
         val model = owner.second

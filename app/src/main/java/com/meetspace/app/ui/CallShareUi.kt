@@ -8,7 +8,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -23,7 +22,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.ClipEntry
-import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -60,7 +58,7 @@ private val darkCallShare = CallShareColors(Color(0xFF25202B), Color(0xFF302936)
 internal fun CallShareDialog(title: String, invitationLink: String?, onInviteParticipants: (() -> Unit)?, close: () -> Unit) {
     val colors = if (MaterialTheme.colorScheme.background.luminance() < .5f) darkCallShare else lightCallShare
     val context = LocalContext.current
-    val clipboard = LocalClipboard.current
+    val clipboard = rememberSensitiveClipboard()
     val scope = rememberCoroutineScope()
     var feedback by remember(invitationLink) { mutableStateOf<String?>(null) }
 
@@ -137,7 +135,7 @@ private fun CallInvitationLink(link: String, colors: CallShareColors, copy: () -
         val shape = RoundedCornerShape(10.dp)
         Row(Modifier.fillMaxWidth().background(colors.paper, shape).border(1.dp, colors.line, shape).padding(4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            SelectionContainer(Modifier.weight(1f).padding(horizontal = 6.dp, vertical = 4.dp)) {
+            SensitiveSelectionContainer(Modifier.weight(1f).padding(horizontal = 6.dp, vertical = 4.dp)) {
                 Text(link, fontSize = 13.sp, lineHeight = 17.sp, modifier = Modifier.testTag("call-share-link"))
             }
             TextButton(copy, Modifier.heightIn(min = 48.dp).background(colors.soft, RoundedCornerShape(7.dp))

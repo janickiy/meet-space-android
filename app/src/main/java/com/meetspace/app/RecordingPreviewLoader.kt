@@ -11,12 +11,8 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 
 internal val LocalRecordingPreviews = staticCompositionLocalOf<RecordingPreviewLoader?> { null }
 
@@ -25,26 +21,30 @@ internal class RecordingPreviewLoader(
     private val open: suspend (Recording, RecordingFile) -> RecordingAccess,
     private val isCurrent: () -> Boolean,
     maxCacheBytes: Int = 8 * 1024 * 1024,
+    private val decode: (ByteArray) -> Bitmap? = ::decodePreview,
 ) : Closeable {
+    private data class Key(val conferenceId: String, val recordingId: String, val fileId: String,
+        val checksum: String?, val sizeBytes: Long?)
+
     private val lock = Any()
     private var closed = false
     private val accesses = mutableSetOf<RecordingAccess>()
     // Thumbnail requests cannot exhaust the repository's eight leases or evict playback.
-    private val permits = Semaphore(2)
-    private val cache = object : LruCache<String, Bitmap>(maxCacheBytes) {
-        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+    private val requests = ThumbnailRequests<Key>()
+    private val cache = object : LruCache<Key, Bitmap>(maxCacheBytes) {
+        override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
     }
     internal val cachedBytes get() = cache.size()
 
-    suspend fun load(recording: Recording, preview: RecordingFile): Bitmap? = withContext(Dispatchers.IO) {
-        if (recording.status !in setOf("ready", "partial_ready") || preview.type != "preview_jpg" ||
-            preview.mimeType != "image/jpeg" || !preview.available || preview.sizeBytes?.let { it > MAX_BYTES } == true) return@withContext null
-        val key = "${recording.conferenceId}|${recording.id}|${preview.id}|${preview.checksumSha256}|${preview.sizeBytes}"
-        permits.withPermit {
-            currentCoroutineContext().ensureActive()
+    suspend fun load(recording: Recording, preview: RecordingFile): Bitmap? {
+        if ((recording.status != "ready" && recording.status != "partial_ready") || preview.type != "preview_jpg" ||
+            preview.mimeType != "image/jpeg" || !preview.available || preview.sizeBytes?.let { it > MAX_BYTES } == true) return null
+        val key = Key(recording.conferenceId, recording.id, preview.id, preview.checksumSha256, preview.sizeBytes)
+        return requests.load(key, cached = {
+            synchronized(lock) { if (closed || !isCurrent()) null else cache.get(key) }
+        }) fetch@{
             synchronized(lock) {
-                if (closed || !isCurrent()) return@withPermit null
-                cache.get(key)?.let { return@withPermit it }
+                if (closed || !isCurrent()) return@fetch null
             }
             var access: RecordingAccess? = null
             try {
@@ -55,18 +55,21 @@ internal class RecordingPreviewLoader(
                     accesses.add(lease)
                 }
                 val encoded = LimitedPreviewBuffer()
+                var unpublished: Bitmap? = null
                 try {
                     lease.copyTo(encoded)
                     currentCoroutineContext().ensureActive()
                     val bytes = encoded.toByteArray()
-                    val bitmap = try { decodePreview(bytes) } finally { bytes.fill(0) }
+                    val bitmap = try { decode(bytes) } finally { bytes.fill(0) }
+                    unpublished = bitmap
                     currentCoroutineContext().ensureActive()
                     if (bitmap != null) synchronized(lock) {
-                        if (closed || !isCurrent()) { bitmap.recycle(); return@withPermit null }
+                        if (closed || !isCurrent()) return@fetch null
                         cache.put(key, bitmap)
+                        unpublished = null
                     }
                     bitmap
-                } finally { encoded.clear() }
+                } finally { encoded.clear(); unpublished?.recycle() }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { null }
             finally {

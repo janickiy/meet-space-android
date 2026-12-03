@@ -1,6 +1,5 @@
 package com.meetspace.app
 
-import android.content.pm.ActivityInfo
 import android.content.Intent
 import android.os.SystemClock
 import android.view.View
@@ -84,8 +83,14 @@ class LiveRecordingsTest {
             await("explicit user pause before rotation") { playerValue(scenario) { !it.playWhenReady && !it.isPlaying } == true }
             val pausedPosition = checkNotNull(playerValue(scenario) { it.currentPosition })
             val beforeOrientation = context.resources.configuration.orientation
-            device.setOrientationLeft()
-            await("real player after orientation change", 45_000) { context.resources.configuration.orientation != beforeOrientation && exists("recording-player-ready") }
+            rotateDisplay()
+            await("recording detail after orientation change") {
+                context.resources.configuration.orientation != beforeOrientation && exists("recording-detail")
+            }
+            // Landscape can put the inline player below the fold. Bring its lazy item back
+            // into view without starting playback again or replacing the retained lease.
+            compose.onNodeWithTag("recording-detail").performScrollToNode(hasTestTag("recording-player-close"))
+            await("real player after orientation change", 45_000) { exists("recording-player-ready") }
             await("video rendered after rotation", 20_000) { exists("recording-video-frame") && playerValue(scenario) { it.videoSize.width > 0 && (it.videoDecoderCounters?.renderedOutputBufferCount ?: 0) > 0 } == true }
             assertTrue("Recreated player retains explicit user pause", playerValue(scenario) { !it.playWhenReady && !it.isPlaying } == true)
             assertTrue("Recreated player retains seek position", playerValue(scenario) { it.currentPosition in 4_800..(pausedPosition + 1_000) } == true)
@@ -112,7 +117,7 @@ class LiveRecordingsTest {
             // Real rotation avoids ActivityScenario's intent-filter bookkeeping: it ignores
             // the transient resume while the delivered inbox action is being consumed.
             val inboxOrientation = context.resources.configuration.orientation
-            device.setOrientationNatural()
+            rotateDisplay()
             await("workspace restored after consumed inbox action") {
                 context.resources.configuration.orientation != inboxOrientation && exists("workspace")
             }
@@ -125,26 +130,21 @@ class LiveRecordingsTest {
         backend.loginPrimary()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val vm = openRecord(scenario)
-            detailClick("recording-load-transcript")
-            await("historical transcript loads even with disabled provider") { vm.state.value.segments.data?.items?.size == 100 && !vm.state.value.segments.loading }
-            assertFalse(vm.state.value.transcript.data!!.enabled)
-            assertEquals("ready", vm.state.value.transcript.data!!.item!!.status)
-            val firstId = vm.state.value.segments.data!!.items.first().id
-            compose.onNodeWithTag("recording-detail").performScrollToNode(hasTestTag("recording-segment-$firstId"))
-            compose.onNodeWithTag("recording-segment-$firstId").assertIsDisplayed()
-            screenshot("stage08-live-transcript.png")
-            detailClick("recording-segments-more")
-            await("second real segment page appended") { vm.state.value.segments.data?.items?.size == 200 && !vm.state.value.segments.loading }
-            detailClick("recording-segments-more")
-            await("last real segment page appended") { vm.state.value.segments.data?.items?.size == backend.resource("segmentCount").toInt() && !vm.state.value.segments.loading }
-            assertNull(vm.state.value.segments.data!!.nextOffset)
-            assertEquals(205, vm.state.value.segments.data!!.items.map { it.id }.toSet().size)
-            detailClick("recording-tab-summary")
-            await("actual historical summary ready") { vm.state.value.summary.data?.item?.status == "ready" }
-            assertFalse(vm.state.value.summary.data!!.enabled)
-            compose.onNodeWithTag("recording-detail").performScrollToNode(hasTestTag("recording-summary"))
-            compose.onNodeWithTag("recording-summary").assertIsDisplayed()
-            screenshot("stage08-live-summary.png")
+            val capabilities = checkNotNull(backend.primary.state.value.session).capabilities
+            assertEquals(capabilities, vm.state.value.capabilities)
+            if (capabilities.transcription && capabilities.aiSummary) {
+                checkVisibleMaterials(vm)
+            } else {
+                // The stock stage08 server advertises neither feature. Its archived material
+                // remains readable via the real API, but the UI must respect the capability flags.
+                assertFalse(capabilities.transcription)
+                assertFalse(capabilities.aiSummary)
+                compose.onNodeWithTag("recording-detail").performScrollToNode(hasTestTag("recording-play-${backend.resource("videoFileId")}"))
+                for (tag in listOf("recording-tab-transcript", "recording-tab-summary", "recording-load-transcript", "recording-load-summary")) {
+                    compose.onNodeWithTag(tag).assertDoesNotExist()
+                }
+                checkArchivedMaterials()
+            }
             assertTrue(vm.state.value.detail.data!!.files.none { it.id == backend.resource("debugFileId") })
             compose.onNodeWithTag("recordings-back").performClick()
             await("back to actual workspace") { exists("tab-profile") }
@@ -153,9 +153,15 @@ class LiveRecordingsTest {
             compose.onNodeWithTag("theme-dark").performScrollTo().performClick()
             await("actual dark preference stored") { backend.primary.state.value.theme == ThemeMode.DARK }
             profileSection("profile-notifications")
-            await("actual notification preferences loaded") { exists("account-notification-push") }
-            compose.onNodeWithTag("account-notification-push").performScrollTo().assertIsNotEnabled()
-            compose.onNodeWithText("Не настроены на этом сервере").assertExists()
+            await("actual notification preferences loaded") { exists("account-notification-form") }
+            val prefs = app.messagingRepository.notificationPreferences()
+            for ((key, enabled) in mapOf("invitation" to prefs.invitation, "reminder" to prefs.reminder,
+                "recording" to prefs.recording, "email" to prefs.email)) {
+                val toggle = compose.onNodeWithTag("notification-pref-$key").performScrollTo().assertIsDisplayed().assertIsEnabled()
+                if (enabled) toggle.assertIsOn() else toggle.assertIsOff()
+            }
+            compose.onNodeWithTag("account-notification-push").assertDoesNotExist()
+            compose.onNodeWithTag("account-notification-save").performScrollTo().assertIsNotEnabled()
             screenshot("stage08-live-settings-dark.png")
             profileMenu()
             compose.onNodeWithTag("profile-about").performScrollTo().performClick()
@@ -168,8 +174,58 @@ class LiveRecordingsTest {
             profileMenu()
             compose.onNodeWithTag("profile-about").performScrollTo().assertTextContains(BuildConfig.VERSION_NAME, substring = true)
             screenshot("stage08-live-settings-light.png")
-            evidence("materials", "historicalReadyWithProviderDisabled=true;segments=205;uniquePages=true;summary=true;debugArtifactHidden=true;actualThemePreferences=true;privacyDialog=true")
+            evidence("materials", "historicalReadyWithProviderDisabled=true;materialsUi=${capabilities.transcription};actualNotificationPreferences=true;segments=205;uniquePages=true;summary=true;debugArtifactHidden=true;actualThemePreferences=true;privacyDialog=true")
         }
+    }
+
+    private fun checkVisibleMaterials(vm: RecordingsViewModel) {
+        detailClick("recording-load-transcript")
+        await("historical transcript loads even with disabled provider") { vm.state.value.segments.data?.items?.size == 100 && !vm.state.value.segments.loading }
+        assertFalse(vm.state.value.transcript.data!!.enabled)
+        assertEquals("ready", vm.state.value.transcript.data!!.item!!.status)
+        val firstId = vm.state.value.segments.data!!.items.first().id
+        compose.onNodeWithTag("recording-detail").performScrollToNode(hasTestTag("recording-segment-$firstId"))
+        compose.onNodeWithTag("recording-segment-$firstId").assertIsDisplayed()
+        screenshot("stage08-live-transcript.png")
+        detailClick("recording-segments-more")
+        await("second real segment page appended") { vm.state.value.segments.data?.items?.size == 200 && !vm.state.value.segments.loading }
+        detailClick("recording-segments-more")
+        await("last real segment page appended") { vm.state.value.segments.data?.items?.size == backend.resource("segmentCount").toInt() && !vm.state.value.segments.loading }
+        assertNull(vm.state.value.segments.data!!.nextOffset)
+        assertEquals(205, vm.state.value.segments.data!!.items.map { it.id }.toSet().size)
+        detailClick("recording-tab-summary")
+        await("actual historical summary ready") { vm.state.value.summary.data?.item?.status == "ready" }
+        assertFalse(vm.state.value.summary.data!!.enabled)
+        compose.onNodeWithTag("recording-detail").performScrollToNode(hasTestTag("recording-summary"))
+        compose.onNodeWithTag("recording-summary").assertIsDisplayed()
+        screenshot("stage08-live-summary.png")
+    }
+
+    private suspend fun checkArchivedMaterials() {
+        val repository = backend.primary.liveRecordings
+        val cid = backend.resource("conferenceId")
+        val rid = backend.resource("recordingId")
+        val transcript = repository.recordingTranscript(cid, rid)
+        assertFalse(transcript.enabled)
+        assertEquals("ready", transcript.item?.status)
+        assertEquals(backend.resource("transcriptId"), transcript.item?.id)
+        val unique = mutableSetOf<String>()
+        for (offset in listOf(0, 100, 200)) {
+            val page = repository.recordingSegments(cid, rid, offset, 100)
+            assertEquals(205L, page.total)
+            assertEquals(minOf(100, 205 - offset), page.items.size)
+            assertEquals(if (offset == 200) null else offset + 100, page.nextOffset)
+            for (segment in page.items) {
+                assertEquals(transcript.item?.id, segment.transcriptId)
+                assertTrue(unique.add(segment.id))
+            }
+        }
+        assertEquals(backend.resource("segmentCount").toInt(), unique.size)
+        val summary = repository.recordingSummary(cid, rid)
+        assertFalse(summary.enabled)
+        assertEquals("ready", summary.item?.status)
+        assertEquals(backend.resource("summaryId"), summary.item?.id)
+        assertFalse(summary.item?.text.isNullOrBlank())
     }
 
     @Test fun actualSystemCreateDocumentDownloadsVerifiedMp4AndCleansItsFile() = runBlocking {
@@ -251,10 +307,16 @@ class LiveRecordingsTest {
             compose.onNodeWithTag("ssh-error").performScrollTo().assertIsDisplayed()
             assertFalse(exists("ssh-auth")); assertFalse(exists("ssh-results")); assertFalse(exists("ssh-install"))
             screenshot("stage08-live-ssh-unavailable.png")
-            compose.onNodeWithTag("ssh-exit").performScrollTo().assertIsDisplayed().performClick()
+            compose.onNodeWithTag("ssh-back").performScrollTo().assertIsDisplayed().performClick()
             await("installer exits safely to welcome") { exists("welcome-connect") }
             evidence("onboarding", "actualHttpsUiLogin=true;actualUiLogout=true;actualLocalSshNetworkFailure=true;actionableError=true;installationAttempted=false")
         }
+    }
+
+    private fun rotateDisplay() {
+        // The launcher can force its own orientation. Use the foreground app's actual
+        // rotation so a previous landscape run cannot turn the next rotation into a no-op.
+        if (device.isNaturalOrientation) device.setOrientationLeft() else device.setOrientationNatural()
     }
 
     private fun openRecord(scenario: ActivityScenario<MainActivity>): RecordingsViewModel {
@@ -327,8 +389,10 @@ class LiveRecordingsTest {
             ?: error("Could not hash the test's exact CreateDocument export")
     }
     private fun awaitDocumentsUi() {
-        assertTrue("System document picker must be foreground", device.wait(Until.hasObject(By.pkg("com.google.android.documentsui")), 8_000)
-            || device.wait(Until.hasObject(By.pkg("com.android.documentsui")), 8_000)); device.waitForIdle()
+        // Either implementation may cold-start after the first half of the wait budget.
+        val picker = By.pkg(Pattern.compile("""com\.(?:google\.)?android\.documentsui"""))
+        assertTrue("System document picker must be foreground", device.wait(Until.hasObject(picker), 16_000))
+        device.waitForIdle()
     }
     private fun chooseDownloads() {
         val pkg = device.currentPackageName; check(pkg in setOf("com.google.android.documentsui", "com.android.documentsui"))

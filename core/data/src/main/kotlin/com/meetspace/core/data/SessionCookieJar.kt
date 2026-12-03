@@ -11,7 +11,9 @@ internal const val AUTH_PATH = "/api/v1/auth"
 internal data class SessionScope(val origin: String, val accountId: String)
 
 @Serializable
-internal data class StoredCredential(val value: String, val expiresAt: Long)
+internal data class StoredCredential(val value: String, val expiresAt: Long) {
+    override fun toString(): String = "StoredCredential(<redacted>)"
+}
 
 /** A jar belongs to exactly one origin; login always starts with an empty jar. */
 internal class SessionCookieJar(

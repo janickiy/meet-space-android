@@ -28,11 +28,14 @@ fun MessagingHost(model: MessagingViewModel, state: MessagingUiState, pushContro
     val effects = rememberCoroutineScope()
     val selected by rememberUpdatedState(state.selectedId)
     val identity by rememberUpdatedState(authScope)
-    val chatMedia = remember(model, authScope, state.selectedId) {
+    val mediaIdentity = model.mediaIdentity
+    val chatMedia = remember(model, mediaIdentity, state.selectedId) {
         val conversation = state.selectedId
-        conversation?.let {
-            ChatMediaLoader(model::downloadMedia, isCurrent = { identity == authScope && selected == conversation })
-        }
+        if (mediaIdentity != null && conversation != null) {
+            ChatMediaLoader(model::downloadMedia, isCurrent = {
+                mediaIdentity == model.mediaIdentity && model.state.value.selectedId == conversation
+            })
+        } else null
     }
     DisposableEffect(chatMedia) { onDispose { chatMedia?.close() } }
     var importTarget by remember { mutableStateOf<Pair<String, String>?>(null) }

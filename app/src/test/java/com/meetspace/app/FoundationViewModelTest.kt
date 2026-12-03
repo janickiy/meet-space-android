@@ -68,6 +68,24 @@ class FoundationViewModelTest {
         assertEquals(1, repository.registerCalls)
     }
 
+    @Test fun pendingEmailVerificationShowsNextStepOnLoginScreen() = runTest(dispatcher) {
+        val repository = FakeRepository().apply {
+            state.value = RepositoryState(listOf(profile), profile.id, ServerVersion("test", "unknown", "unknown"))
+            registrationResult = RegistrationResult(
+                User("new-user", "new@example.test"), signedIn = false, emailVerificationRequired = true,
+            )
+        }
+        val model = FoundationViewModel(repository)
+        runCurrent()
+        model.navigate(FoundationScreen.REGISTER)
+        model.register("Test", "new@example.test", "synthetic-password", "synthetic-password")
+        runCurrent()
+        assertEquals(FoundationScreen.LOGIN, model.state.value.screen)
+        assertEquals("new@example.test", model.state.value.loginEmail)
+        assertEquals("Аккаунт создан. Подтвердите email по ссылке из письма и войдите.", model.state.value.notice)
+        assertEquals(0, repository.loginCalls)
+    }
+
     @Test fun duplicateRegistrationKeepsRegistrationScreenWithSafeServerError() = runTest(dispatcher) {
         val repository = FakeRepository().apply {
             state.value = RepositoryState(listOf(profile), profile.id, ServerVersion("test", "unknown", "unknown"))

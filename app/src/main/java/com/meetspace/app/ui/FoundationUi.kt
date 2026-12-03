@@ -2,7 +2,6 @@ package com.meetspace.app.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -45,12 +44,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
-import androidx.compose.material.icons.automirrored.outlined.Chat
-import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.ArrowOutward
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Dns
@@ -59,8 +54,6 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PersonOutline
-import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.outlined.VideoCall
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -73,10 +66,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LocalTextStyle
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -94,11 +84,9 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -106,7 +94,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.heading
@@ -128,7 +115,6 @@ import androidx.window.core.layout.WindowSizeClass
 import com.meetspace.app.R
 import com.meetspace.app.AvatarImage
 import com.meetspace.core.designsystem.MeetSpaceTokens
-import com.meetspace.core.model.Capabilities
 import com.meetspace.core.model.RepositoryState
 import com.meetspace.core.model.ServerProfile
 import com.meetspace.core.model.ThemeMode
@@ -880,54 +866,6 @@ private fun FutureFeature(title: String, subtitle: String, explanation: String, 
 }
 
 @Composable
-internal fun ServerInfo(repository: RepositoryState) {
-    Surface(shape = MeetSpaceTokens.CardShape, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.Dns, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Text("Пространство команды", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
-            }
-            Text(repository.selectedProfile?.origin.orEmpty(), style = MaterialTheme.typography.bodyLarge)
-            repository.version?.let { version ->
-                Detail("Версия сервера", version.version.ifBlank { "Не указана" })
-                Detail("Коммит", version.commit.ifBlank { "Не указан" })
-                Detail("Дата сборки", version.buildTime.ifBlank { "Не указана" })
-            } ?: Text("Сведения о сборке пока не получены", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-}
-
-@Composable
-internal fun CapabilityInfo(capabilities: Capabilities?) {
-    Surface(shape = MeetSpaceTokens.CardShape, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("Возможности сервера", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
-            Text("Возможности сообщает выбранный сервер. Доступ к материалам зависит от его настроек и ваших прав.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (capabilities == null) Text("Данные пока не получены", style = MaterialTheme.typography.bodyMedium)
-            else {
-                listOf(
-                    "Субтитры в реальном времени" to capabilities.liveCaptions,
-                    "Расшифровка встречи" to capabilities.transcription,
-                    "Итоги с помощью ИИ" to capabilities.aiSummary,
-                    "Смысловой поиск" to capabilities.semanticSearch,
-                    "Аналитика встреч" to capabilities.meetingAnalytics,
-                ).forEach { (name, enabled) -> Detail(name, if (enabled) "Доступно на сервере" else "Не заявлено") }
-                Detail("Режимы записи", capabilities.recordingModes.joinToString().ifBlank { "Не заявлены" })
-                if (capabilities.buildVersion.isNotBlank()) Detail("Сборка API", capabilities.buildVersion)
-            }
-        }
-    }
-}
-
-@Composable
-private fun Detail(label: String, value: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, style = MaterialTheme.typography.bodyMedium)
-    }
-}
-
-@Composable
 private fun IntroHeading(eyebrow: String, title: String, subtitle: String, compact: Boolean = false) {
     val wide = LocalOnboardingWide.current
     Column(Modifier.padding(bottom = if (compact) { if (wide) 5.dp else 7.dp } else if (wide) 10.dp else 6.dp)) {
@@ -1031,8 +969,6 @@ private fun Message(state: FoundationUiState, onClearMessage: () -> Unit) {
         }
     }
 }
-
-private fun initials(label: String): String = label.trim().split(Regex("\\s+")).filter(String::isNotBlank).take(2).mapNotNull { it.firstOrNull()?.uppercaseChar() }.joinToString("").ifBlank { "MS" }
 
 private fun backDestination(state: FoundationUiState): FoundationScreen = when {
     state.screen == FoundationScreen.REGISTER -> FoundationScreen.LOGIN

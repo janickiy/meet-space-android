@@ -119,13 +119,23 @@ internal class MessagingApi(private val api: MeetSpaceApi) {
         val target = path(id) + listOf("attachments", pending.id, "content")
         // Never use an untrusted server URL as an upload destination.
         if (init.text("uploadUrl", 1000) != "/api/v1/" + target.joinToString("/")) throw InvalidContract()
-        if (pending.size != bytes.size.toLong() || pending.filename != name || pending.mimeType != expectedMime) throw InvalidContract()
-        val uploaded = attachment(parse(api.upload(origin, target, token, bytes)).item(), id)
-        same(uploaded.id, pending.id)
-        val final = attachment(request(origin, token, path(id) + listOf("attachments", pending.id, "finalize"), "POST").item(), id)
-        same(final.id, pending.id)
         val digest = sha256(bytes)
-        if (final.status != "ready" || final.size != bytes.size.toLong() || final.checksum != digest) throw InvalidContract()
+        fun checkFile(file: ChatAttachment) {
+            if (file.id != pending.id || file.messageId != null || file.size != bytes.size.toLong() ||
+                file.filename != name || file.mimeType != expectedMime || file.checksum.isNotEmpty() && file.checksum != digest)
+                throw InvalidContract()
+        }
+        checkFile(pending)
+        // Repeating init with the same request ID can return an already finalized file.
+        // Sending its bytes again would be rejected because only pending files accept PUT.
+        if (pending.status == "ready" && pending.checksum == digest) return pending
+        if (pending.status != "pending") throw InvalidContract()
+        val uploaded = attachment(parse(api.upload(origin, target, token, bytes)).item(), id)
+        checkFile(uploaded)
+        if (uploaded.status != "pending" || uploaded.checksum != digest) throw InvalidContract()
+        val final = attachment(request(origin, token, path(id) + listOf("attachments", pending.id, "finalize"), "POST").item(), id)
+        checkFile(final)
+        if (final.status != "ready" || final.checksum != digest) throw InvalidContract()
         return final
     }
     suspend fun download(origin: String, token: String, id: String, attachment: ChatAttachment): ByteArray {
@@ -193,6 +203,13 @@ internal class MessagingApi(private val api: MeetSpaceApi) {
 
     companion object {
         const val MAX_FILE_BYTES = 10 * 1024 * 1024
+        fun messagePayload(input: ChatMessageInput): JsonObject {
+            if (input.attachmentIds.size > 5 || input.attachmentIds.distinct().size != input.attachmentIds.size) input()
+            input.attachmentIds.forEach(::inputId)
+            return fields("clientRequestId" to inputId(input.clientRequestId),
+                "text" to inputText(input.text, 4000, input.attachmentIds.isEmpty(), multiline = true),
+                "replyTo" to input.replyTo?.let(::inputId), "attachmentIds" to input.attachmentIds)
+        }
         /** Shared filename/MIME/size contract for personal and conference chat files. */
         fun fileInput(filename: String, mimeType: String, size: Int): Pair<String, String> {
             val name = inputText(filename, 180, true)

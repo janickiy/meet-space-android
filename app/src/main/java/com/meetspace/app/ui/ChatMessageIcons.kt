@@ -1,13 +1,5 @@
 package com.meetspace.app.ui
 
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.PathParser
-import androidx.compose.ui.unit.dp
-
 /** Outline icons from the Android chat reference. */
 internal object ChatMessageIcons {
     val Reply by lazy { icon("Reply", "M20 18v-2a4 4 0 0 0-4-4H4", "m9 17-5-5 5-5") }
@@ -44,16 +36,5 @@ internal object ChatMessageIcons {
     val Plus by lazy { icon("Plus", "M5 12h14", "M12 5v14") }
     val Download by lazy { icon("Download", "M12 15V3", "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "m7 10 5 5 5-5") }
 
-    private fun icon(name: String, vararg paths: String): ImageVector =
-        ImageVector.Builder("ChatMessage$name", 24.dp, 24.dp, 24f, 24f).apply {
-            paths.forEach { path ->
-                addPath(
-                    pathData = PathParser().parsePathString(path).toNodes(),
-                    stroke = SolidColor(Color.Black),
-                    strokeLineWidth = 1.75f,
-                    strokeLineCap = StrokeCap.Round,
-                    strokeLineJoin = StrokeJoin.Round,
-                )
-            }
-        }.build()
+    private fun icon(name: String, vararg paths: String) = outlineIcon("ChatMessage$name", paths)
 }

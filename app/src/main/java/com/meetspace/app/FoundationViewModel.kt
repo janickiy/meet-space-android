@@ -10,6 +10,7 @@ import com.meetspace.core.model.AppFailure
 import com.meetspace.core.model.FailureKind
 import com.meetspace.core.model.ThemeMode
 import com.meetspace.core.model.RepositoryState
+import com.meetspace.core.model.RegistrationResult
 import com.meetspace.core.model.RegistrationValidation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,7 +62,7 @@ class FoundationViewModel(private val repository: FoundationRepository,
             mutableState.update { it.copy(accountSection = "accounts", notice = "Аккаунт добавлен и выбран.") }
         } else {
             mutableState.update { it.copy(accountCreatedEmail = result.user.email,
-                notice = "Аккаунт создан. Войдите с указанными email и паролем. ${result.signInFailure.orEmpty()}".trim()) }
+                notice = registrationNotice(result)) }
         }
     }
 
@@ -108,10 +109,17 @@ class FoundationViewModel(private val repository: FoundationRepository,
             mutableState.update { it.copy(
                 repository = repository.state.value, screen = FoundationScreen.LOGIN,
                 loginEmail = result.user.email, loginEmailProfileId = profileId,
-                notice = "Аккаунт создан. Войдите с указанными email и паролем. ${result.signInFailure.orEmpty()}".trim(),
+                notice = registrationNotice(result),
             ) }
         }
     }
+
+    private fun registrationNotice(result: RegistrationResult): String =
+        if (result.emailVerificationRequired) {
+            "Аккаунт создан. Подтвердите email по ссылке из письма и войдите."
+        } else {
+            "Аккаунт создан. Войдите с указанными email и паролем. ${result.signInFailure.orEmpty()}".trim()
+        }
 
     fun logout() = identityOperation {
         val result = repository.logout()

@@ -4,11 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
-import android.media.ExifInterface
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 
 internal const val MAX_AVATAR_CROP_INPUT_BYTES = 8 * 1024 * 1024
@@ -34,29 +31,7 @@ internal fun decodeAvatarCropSource(bytes: ByteArray): Bitmap {
         inSampleSize = sample
         inPreferredConfig = Bitmap.Config.ARGB_8888
     }) ?: throw IllegalArgumentException("Не удалось прочитать фото.")
-    val owned = linkedSetOf(decoded)
-    var result: Bitmap? = null
-    try {
-        val orientation = runCatching {
-            ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-        val matrix = Matrix().apply {
-            when (orientation) {
-                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
-                ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)
-                ExifInterface.ORIENTATION_FLIP_VERTICAL -> setScale(1f, -1f)
-                ExifInterface.ORIENTATION_TRANSPOSE -> { setRotate(90f); postScale(-1f, 1f) }
-                ExifInterface.ORIENTATION_ROTATE_90 -> setRotate(90f)
-                ExifInterface.ORIENTATION_TRANSVERSE -> { setRotate(-90f); postScale(-1f, 1f) }
-                ExifInterface.ORIENTATION_ROTATE_270 -> setRotate(-90f)
-            }
-        }
-        val oriented = if (matrix.isIdentity) decoded else {
-            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also(owned::add)
-        }
-        result = oriented
-        return oriented
-    } finally { owned.filterNot { it === result }.forEach(Bitmap::recycle) }
+    return decoded.orientFromExif(bytes)
 }
 
 /** Encode exactly the rectangle shown by the editor; the circular guide is a preview mask only. */

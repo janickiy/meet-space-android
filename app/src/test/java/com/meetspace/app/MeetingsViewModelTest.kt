@@ -96,6 +96,25 @@ class MeetingsViewModelTest {
         assertEquals(MeetingsView.PAST, model.state.value.listView)
     }
 
+    @Test fun lateCompletionCannotUnregisterTheNextWorkspaceRequest() = runTest(dispatcher) {
+        val old = CompletableDeferred<MeetingPage>()
+        val current = CompletableDeferred<MeetingPage>()
+        val repository = FakeMeetings().apply {
+            timelineResult = { withContext(NonCancellable) { old.await() } }
+        }
+        val model = model(repository)
+        model.refreshList(); runCurrent()
+        model.suspendWork()
+        repository.timelineResult = { current.await() }
+        model.refreshList(); runCurrent()
+        old.complete(MeetingPage(emptyList(), null)); runCurrent()
+        assertTrue(model.state.value.list.loading)
+        model.suspendWork(); runCurrent()
+        current.complete(MeetingPage(listOf(meeting("stale")), null)); runCurrent()
+        assertNull(model.state.value.list.data)
+        assertFalse(model.state.value.list.loading)
+    }
+
     @Test fun lateResponseFromPreviousAccountCannotRepopulateClearedWorkspace() = runTest(dispatcher) {
         val gate = CompletableDeferred<MeetingPage>()
         val foundation = FakeFoundation()
@@ -202,6 +221,23 @@ class MeetingsViewModelTest {
         assertEquals(MeetingsScope.OWNED, repository.queries.last().scope)
     }
 
+    @Test fun cursorCycleIsRejectedIndependentlyForTheListAndEachCalendarView() = runTest(dispatcher) {
+        val repository = FakeMeetings().apply {
+            timelineResult = { MeetingPage(emptyList(), if (it.cursor == "a") "b" else "a") }
+        }
+        val model = model(repository)
+        model.refreshList(); model.refreshCalendar(); runCurrent()
+        model.moreList(); model.moreCalendar(); runCurrent()
+        assertEquals("b", model.state.value.list.data?.nextCursor)
+        assertTrue(model.state.value.calendarFeeds.values.all { it.data?.nextCursor == "b" })
+        model.moreList(); model.moreCalendar(); runCurrent()
+        assertNotNull(model.state.value.list.error)
+        assertTrue(model.state.value.calendarFeeds.values.all { it.error != null && it.data?.nextCursor == "b" })
+        model.refreshList(); model.refreshCalendar(); runCurrent()
+        assertNull(model.state.value.list.error)
+        assertTrue(model.state.value.calendarFeeds.values.all { it.error == null && it.data?.nextCursor == "a" })
+    }
+
     @Test fun paginationDeduplicatesIdsUsingNewerProjectionAndStopsRepeatedCursor() = runTest(dispatcher) {
         val repository = FakeMeetings().apply {
             timelineResult = { query -> if (query.cursor == null) MeetingPage(listOf(meeting("same").copy(title = "Old")), "page-two")
@@ -232,7 +268,28 @@ class MeetingsViewModelTest {
         gate.complete(meeting("created")); runCurrent()
         assertFalse(model.state.value.actionBusy)
         assertEquals("created", model.state.value.detailId)
+        assertEquals(listOf("created"), repository.detailRequests)
         assertEquals(1L, model.state.value.mutationRevision)
+    }
+
+    @Test fun queuedCreateIsDroppedWhenTheAccountChangesBeforeTheRequestStarts() = runTest(dispatcher) {
+        val foundation = FakeFoundation()
+        val repository = FakeMeetings()
+        val model = model(repository, foundation)
+        runCurrent()
+
+        model.create(MeetingInput("Requested on the first account"))
+        foundation.state.value = foundation.state.value.copy(
+            session = AccountSession(User("other", "other@example.test"), Capabilities(), true),
+        )
+        runCurrent()
+
+        assertEquals(0, repository.createCalls)
+        assertNull(model.state.value.detailId)
+        assertFalse(model.state.value.actionBusy)
+        model.create(MeetingInput("Requested on the second account"))
+        runCurrent()
+        assertEquals(1, repository.createCalls)
     }
 
     @Test fun unknownCreateOutcomeRequiresSuccessfulReadAndExplicitAcknowledgementBeforeAnotherPost() = runTest(dispatcher) {
@@ -405,6 +462,7 @@ class MeetingsViewModelTest {
 
     private class FakeMeetings : MeetingsRepository {
         val queries = mutableListOf<MeetingsQuery>()
+        val detailRequests = mutableListOf<String>()
         var createCalls = 0
         var timelineResult: suspend (MeetingsQuery) -> MeetingPage = { MeetingPage(emptyList(), null) }
         var conferenceResult: suspend (String) -> Meeting = { meeting(it) }
@@ -413,7 +471,10 @@ class MeetingsViewModelTest {
         var membershipResult: suspend (String) -> MeetingParticipant? = { participant(it) }
         var joinResult: suspend (String) -> MeetingParticipant = { participant("room") }
         override suspend fun timeline(query: MeetingsQuery): MeetingPage { queries += query; return timelineResult(query) }
-        override suspend fun conference(id: String) = conferenceResult(id)
+        override suspend fun conference(id: String): Meeting {
+            detailRequests += id
+            return conferenceResult(id)
+        }
         override suspend fun createMeeting(input: MeetingInput): Meeting { createCalls++; return createResult(input) }
         override suspend fun scheduleMeeting(id: String, scheduledAt: Instant, plannedDurationMin: Int?) = meeting(id, "scheduled").copy(scheduledAt = scheduledAt, plannedDurationMin = plannedDurationMin)
         override suspend fun transitionMeeting(id: String, transition: MeetingTransition) = meeting(id)

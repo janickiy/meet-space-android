@@ -10,9 +10,11 @@ import com.meetspace.core.model.MeetingsView
 import com.meetspace.core.model.ThemeMode
 import java.time.Instant
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -348,6 +350,84 @@ class MeetingsRepositoryTest {
         assertNull(upgrade.getHeader("Authorization")); assertNull(upgrade.getHeader("Cookie"))
         assertEquals("go-recorder.v1", upgrade.getHeader("Sec-WebSocket-Protocol"))
         call.close(); assertFalse(call.send("late"))
+        assertNull("Closed signaling must not be owned by the process", repository.socketOwner("call"))
+    }
+
+    @Test fun `call socket distinguishes policy rejection from recoverable server closures`() = runBlocking {
+        signIn()
+        for ((code, reason, retryable) in listOf(
+            Triple(1008, "access_revoked", false),
+            Triple(1008, "authentication_expired", true),
+            Triple(1008, "broker_unavailable", true),
+            Triple(1011, "internal_error", true),
+        )) {
+            val call = openWithUpgrade(callUpgrade { it.close(code, reason) })
+            assertDisconnected(call, retryable)
+        }
+    }
+
+    @Test fun `call socket releases ownership even when the upgrade fails before any frame`() = runBlocking {
+        signIn()
+        for ((status, retryable) in listOf(403 to false, 503 to true)) {
+            val call = openWithUpgrade(MockResponse().setResponseCode(status))
+            assertDisconnected(call, retryable)
+        }
+    }
+
+    @Test fun `call socket reports transient congestion after its bounded queue fills`() = runBlocking {
+        signIn()
+        val call = openWithUpgrade(callUpgrade { socket -> repeat(129) { socket.send("frame-$it") } })
+        withTimeout(3000) { while (repository.socketOwner("call") === call) delay(5) }
+        repeat(128) { assertEquals("frame-$it", call.messages.receive()) }
+        assertDisconnected(call, retryable = true)
+    }
+
+    @Test fun `call socket rejects a different subprotocol before delivering the first frame`() = runBlocking {
+        signIn()
+        val call = openWithUpgrade(callUpgrade("other.v1") { it.send("must-not-arrive") })
+        assertDisconnected(call, false)
+    }
+
+    @Test fun `late events from a replaced call cannot close or feed its successor`() = runBlocking {
+        signIn()
+        val firstPeer = CompletableDeferred<WebSocket>()
+        val first = openWithUpgrade(callUpgrade { firstPeer.complete(it) })
+        val oldPeer = withTimeout(3000) { firstPeer.await() }
+        val nextPeer = CompletableDeferred<WebSocket>()
+        val next = openWithUpgrade(callUpgrade { nextPeer.complete(it) })
+        try {
+            val peer = withTimeout(3000) { nextPeer.await() }
+            oldPeer.send("late")
+            first.close()
+            assertDisconnected(first, false)
+            assertTrue(peer.send("current"))
+            assertEquals("current", withTimeout(3000) { next.messages.receive() })
+            assertSame(next, repository.socketOwner("call"))
+        } finally {
+            next.close()
+        }
+    }
+
+    private fun callUpgrade(protocol: String = "go-recorder.v1", opened: (WebSocket) -> Unit) =
+        MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) = opened(webSocket)
+        }).setHeader("Sec-WebSocket-Protocol", protocol)
+
+    private suspend fun openWithUpgrade(response: MockResponse): CallSignaling {
+        server.enqueue(json("""{"iceServers":[]}"""))
+        server.enqueue(json("""{"ticket":"test-only"}"""))
+        server.enqueue(response)
+        return repository.openCall(ID)
+    }
+
+    private suspend fun assertDisconnected(call: CallSignaling, retryable: Boolean) {
+        val result = withTimeout(3000) { call.messages.receiveCatching() }
+        val cause = result.exceptionOrNull()
+        assertTrue("Expected a closed channel without a frame", cause is CallDisconnected)
+        assertEquals(retryable, (cause as CallDisconnected).retryable)
+        assertFalse(call.send("late"))
+        // A waiting receiver may resume before the channel's close handler has returned.
+        withTimeout(3000) { while (repository.socketOwner("call") === call) delay(5) }
     }
 
     @Test fun `logout invalidates active call before clearing credentials`() = runBlocking {
@@ -441,6 +521,32 @@ class MeetingsRepositoryTest {
         server.enqueue(json("""{"status":"success"}""")); repository.logout(); take()
         val after = server.requestCount
         failure { repository.joinGuest("https://foreign.example/i/$CODE", "Visitor") }; assertEquals(after, server.requestCount)
+    }
+
+    @Test fun `revoked session during restore does not block guest entry`() = runBlocking {
+        signIn()
+        val before = profiles.value.selectedProfileId
+        server.enqueue(json("""{"version":"dev","commit":"unknown","buildTime":"unknown"}"""))
+        server.enqueue(json("{}", 401))
+        assertEquals(FailureKind.SESSION_EXPIRED, failure { repository.restore() }.kind)
+        assertEquals("/version", take().path)
+        assertEquals("$AUTH_PATH/refresh", take().path)
+
+        assertEquals(before, profiles.value.selectedProfileId)
+        assertTrue(credentials.values.isEmpty())
+        assertNull(repository.state.value.session)
+        server.enqueue(json("""{"status":"success","accessToken":"guest-access","tokenType":"Bearer","expiresIn":3600,"user":{"id":"$OTHER_USER","email":"","displayName":"Visitor","guestConferenceId":"$ID"}}"""))
+        server.enqueue(json("""{"status":"success","item":${meeting("active")}}"""))
+        server.enqueue(json(participantBody(userId = OTHER_USER)))
+        repository.joinGuest(CODE, "Visitor")
+
+        val joined = take()
+        assertEquals("/api/v1/conference-invites/$CODE/guest", joined.path)
+        assertNull(joined.getHeader("Authorization"))
+        assertNull(joined.getHeader("Cookie"))
+        assertEquals(ID, repository.state.value.session?.guestMeeting?.id)
+        assertNull(profiles.value.profiles.single().accountId)
+        assertTrue(credentials.values.isEmpty())
     }
 
     private suspend fun signIn() {

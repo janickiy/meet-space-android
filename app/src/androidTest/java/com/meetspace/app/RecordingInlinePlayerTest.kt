@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -13,6 +14,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -121,7 +125,7 @@ class RecordingInlinePlayerTest {
             compose.runOnIdle {
                 nativeView = requireNotNull(playerView(compose.activity.window.decorView))
                 native = nativeView.player as ExoPlayer
-                native.seekTo(7_000)
+                playback.seekRequest.value = 1L to 7_000L
             }
             compose.waitUntil(10_000) { playerValue { it.playbackState == Player.STATE_READY && it.currentPosition >= 6_900 } == true }
 
@@ -160,6 +164,40 @@ class RecordingInlinePlayerTest {
             }
         } finally {
             compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+            compose.runOnIdle { visible = false }
+            compose.waitForIdle()
+            access.close()
+        }
+    }
+
+    @Test fun changingOnlyTheLifecycleOwnerMovesTheStopObserverWithoutReleasingTheActivePlayer() {
+        class Owner : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.STARTED }
+        }
+        val first = compose.runOnUiThread { Owner() }
+        val second = compose.runOnUiThread { Owner() }
+        val access = LocalWaveAccess()
+        val playback = RecordingPlayback(access, "Проверка владельца")
+        var owner by mutableStateOf(first)
+        var visible by mutableStateOf(true)
+        compose.setContent {
+            CompositionLocalProvider(LocalLifecycleOwner provides owner) {
+                if (visible) RecordingPlayer(playback, close = { visible = false }, retry = {}, inline = true)
+            }
+        }
+        try {
+            awaitReady()
+            val native = checkNotNull(playerValue { it })
+            compose.runOnIdle { owner = second }
+            compose.runOnIdle {
+                assertFalse(native.isReleased)
+                assertSame(native, playerView(compose.activity.window.decorView)?.player)
+                first.lifecycle.currentState = Lifecycle.State.CREATED
+                assertTrue(native.playWhenReady)
+                second.lifecycle.currentState = Lifecycle.State.CREATED
+                assertFalse(native.playWhenReady)
+            }
+        } finally {
             compose.runOnIdle { visible = false }
             compose.waitForIdle()
             access.close()

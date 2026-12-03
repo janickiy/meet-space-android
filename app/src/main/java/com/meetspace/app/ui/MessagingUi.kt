@@ -92,22 +92,36 @@ fun MessagingWorkspace(state: MessagingUiState, actions: MessagingActions, modif
     var confirmSelectionDelete by remember(state.selfId, state.selectedId) { mutableStateOf(false) }
     var threadStart by remember { mutableFloatStateOf(0f) }
     val focus = LocalFocusManager.current
-    val selectable = remember(state.messages.data, state.selectedId) {
-        state.messages.data.orEmpty().filter { it.conversationId == state.selectedId && it.deletedAt == null && it.kind == "message" }
+    val selecting = selection != null
+    val needsSelectable = selecting || messageMenu != null
+    val selectable = remember(needsSelectable, state.messages.data, state.selectedId) {
+        if (needsSelectable) {
+            state.messages.data.orEmpty().filter {
+                it.conversationId == state.selectedId && it.deletedAt == null && it.kind == "message"
+            }
+        } else emptyList()
     }
-    val selected = selectable.filter { it.id in selection.orEmpty() }
+    val selected = remember(selectable, selection) {
+        val ids = selection.orEmpty()
+        if (ids.isEmpty()) emptyList() else selectable.filter { it.id in ids }
+    }
     fun closeSelection() {
         confirmSelectionDelete = false
         selection = null
     }
-    LaunchedEffect(state.bulkDeleteRevision) { if (state.bulkDeleteRevision > 0) closeSelection() }
-    LaunchedEffect(selected.isEmpty(), state.messages.loading) {
-        if (selected.isEmpty() && !state.messages.loading) confirmSelectionDelete = false
+    // Compose retains the effect block until its keys change, even after the coroutine finishes.
+    val deleteRevision = state.bulkDeleteRevision
+    val mutationRevision = state.mutationRevision
+    val noSelection = selected.isEmpty()
+    val loadingMessages = state.messages.loading
+    LaunchedEffect(deleteRevision) { if (deleteRevision > 0) closeSelection() }
+    LaunchedEffect(noSelection, loadingMessages) {
+        if (noSelection && !loadingMessages) confirmSelectionDelete = false
     }
     LaunchedEffect(Unit) { actions.activate() }
     LaunchedEffect(inboxRequested) { if (inboxRequested) { actions.loadNotifications(); notifications = true; consumeInbox() } }
     LaunchedEffect(state.selectedId) { newChat = false; members = false; deleteMessage = null }
-    LaunchedEffect(state.mutationRevision) { if (state.mutationRevision > 0) newChat = false }
+    LaunchedEffect(mutationRevision) { if (mutationRevision > 0) newChat = false }
     LaunchedEffect(state.selectedFolderId) { candidates = false }
     // Handle Home shortcuts after initial state effects so a restored selection cannot dismiss them.
     LaunchedEffect(newChatRequested, foldersRequested) {
@@ -259,7 +273,12 @@ private fun ConversationList(state: MessagingUiState, actions: MessagingActions,
     var folderMenu by remember { mutableStateOf(false) }
     val listScroll = rememberLazyListState()
     LaunchedEffect(searchOpen) { if (searchOpen) listScroll.scrollToItem(0) }
-    val selectedFolder = state.folders.data.orEmpty().find { it.id == state.selectedFolderId }
+    val selectedFolder = remember(state.folders.data, state.selectedFolderId) {
+        state.folders.data.orEmpty().find { it.id == state.selectedFolderId }
+    }
+    val unreadCount = remember(state.conversations.data) {
+        state.conversations.data.orEmpty().count { it.unreadCount > 0 }
+    }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = if (wide) 16.dp else 17.dp),
             horizontalArrangement = Arrangement.spacedBy(if (smallPhone) 16.dp else 23.dp)) {
@@ -267,7 +286,7 @@ private fun ConversationList(state: MessagingUiState, actions: MessagingActions,
             tabs.forEach { (filter, label) ->
                 MessagingFilter(label,
                     state.selectedFolderId == null && state.filter == filter, "chat-filter-${filter.name.lowercase()}",
-                    count = if (filter == ChatFilter.UNREAD) state.conversations.data.orEmpty().count { it.unreadCount > 0 } else null,
+                    count = if (filter == ChatFilter.UNREAD) unreadCount else null,
                     onClick = { actions.filter(filter) })
             }
             Box {
@@ -512,13 +531,16 @@ private fun ConversationDetail(state: MessagingUiState, actions: MessagingAction
                 }
                 if (!compactHeight) conversation?.let { ConversationAvatar(it, if (showBack) 32.dp else 42.dp, groupBadge = it.type == "group") }
                 Column(Modifier.weight(1f)) {
+                    val peerStatus = when (state.peerOnline) { true -> "В сети"; false -> "Не в сети"; null -> "Личный чат" }
+                    val description = if (compactHeight && conversation != null) {
+                        if (conversation.type == "group") "Группа, ${memberCountLabel(conversation.memberCount)}" else peerStatus
+                    } else null
                     Text(conversation?.title?.ifBlank { "Чат" } ?: "Загружаем чат…", fontSize = if (showBack) 13.sp else 14.sp,
                         lineHeight = if (showBack) 20.sp else 21.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics {
-                            if (compactHeight && conversation != null) stateDescription = if (conversation.type == "group") "Группа, ${memberCountLabel(conversation.memberCount)}"
-                                else when (state.peerOnline) { true -> "В сети"; false -> "Не в сети"; null -> "Личный чат" }
+                            if (description != null) stateDescription = description
                         })
                     if (!compactHeight) conversation?.let {
-                        Text(if (it.type == "group") "Группа · ${memberCountLabel(it.memberCount)}" else when (state.peerOnline) { true -> "В сети"; false -> "Не в сети"; null -> "Личный чат" },
+                        Text(if (it.type == "group") "Группа · ${memberCountLabel(it.memberCount)}" else peerStatus,
                             Modifier.padding(top = 3.dp), fontSize = if (showBack) 10.sp else 11.sp,
                             lineHeight = if (showBack) 15.sp else 17.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -622,48 +644,25 @@ private fun ConversationDetail(state: MessagingUiState, actions: MessagingAction
                 LoadingStatus(state.messages.loading, state.messages.error, actions.refreshMessages, Modifier.padding(horizontal = 12.dp))
             }
         }
-        val messages = remember(state.messages.data) { state.messages.data.orEmpty().sortedByDescending { it.sequence } }
-        val scroll = rememberLazyListState()
-        LaunchedEffect(state.focusedMessageId, state.messages.data, state.localMessages.size) {
-            state.focusedMessageId?.let { id -> messages.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { scroll.scrollToItem(it + state.localMessages.size) } }
-        }
-        LaunchedEffect(state.selectedId, messages.firstOrNull()?.id, state.localMessages.lastOrNull()?.clientRequestId) {
-            if (!state.viewingContext && (state.localMessages.isNotEmpty() || messages.isNotEmpty() &&
-                (scroll.firstVisibleItemIndex <= 1 || messages.first().senderId == state.selfId))) scroll.scrollToItem(0)
-        }
-        LazyColumn(state = scroll, reverseLayout = true, modifier = Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background).testTag("message-history"),
-            contentPadding = PaddingValues(start = if (showBack) 12.dp else 24.dp, end = if (showBack) 12.dp else 24.dp,
-                top = if (showBack) 18.dp else 20.dp, bottom = if (showBack) 8.dp else 12.dp),
-            verticalArrangement = Arrangement.spacedBy(if (selecting) 7.dp else if (showBack) 14.dp else 18.dp, Alignment.Top)) {
-            if (compactHeight && (state.error != null || state.notice != null)) item("workspace-notice") { MessagingNotice(state.error, state.notice, actions.clearMessage) }
-            if (compactHeight && (state.detail.loading || state.detail.error != null || state.messages.loading || state.messages.error != null)) item("history-status") {
-                Column {
-                    LoadingStatus(state.detail.loading, state.detail.error, actions.refreshMessages)
-                    LoadingStatus(state.messages.loading, state.messages.error, actions.refreshMessages)
-                }
-            }
-            if (messages.isEmpty() && state.localMessages.isEmpty() && state.messages.data != null && !state.messages.loading && state.messages.error == null) item { EmptyChat("Начните разговор") }
-            items(state.localMessages.sortedByDescending { it.createdAt }, key = { it.id }) { message ->
-                LocalMessageBubble(message, actions, showBack)
-            }
-            itemsIndexed(messages, key = { _, message -> message.id }) { index, message ->
-                Column(verticalArrangement = Arrangement.spacedBy(if (showBack) 14.dp else 18.dp)) {
-                    val day = message.createdAt.atZone(ZoneId.systemDefault()).toLocalDate()
-                    val previousDay = messages.getOrNull(index + 1)?.createdAt?.atZone(ZoneId.systemDefault())?.toLocalDate()
-                    if (day != previousDay) {
-                        Text(chatDateLabel(day), Modifier.fillMaxWidth(), fontSize = 10.sp, lineHeight = 15.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                        if (showBack || selecting) Text(if (selecting) "Нажмите на сообщения для выбора" else "Удерживайте сообщение, чтобы открыть действия",
-                            Modifier.fillMaxWidth(), fontSize = 11.sp, lineHeight = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                    }
-                    MessageBubble(message, state.selfId, operationsBusy, actions, showBack, state.focusedMessageId == message.id,
-                        selecting = selecting, selected = message.id in selection.orEmpty(),
-                        onSelect = { onToggleMessage(message.id) }, onMenu = { onMessageMenu(message, it) })
-                }
-            }
-            if (state.messageCursor != null) item { MoreButton("Предыдущие сообщения", "messages-more", state.messages.loading, actions.moreMessages) }
-        }
+        MessageHistory(
+            conversationId = state.selectedId,
+            selfId = state.selfId,
+            history = state.messages,
+            pending = state.localMessages,
+            detailStatus = state.detail.takeIf { compactHeight },
+            error = state.error.takeIf { compactHeight },
+            notice = state.notice.takeIf { compactHeight },
+            focusedMessageId = state.focusedMessageId,
+            hasMore = state.messageCursor != null,
+            viewingContext = state.viewingContext,
+            operationsBusy = operationsBusy,
+            actions = actions,
+            showBack = showBack,
+            selection = selection,
+            onToggleMessage = onToggleMessage,
+            onMessageMenu = onMessageMenu,
+            modifier = Modifier.weight(1f),
+        )
         if (state.viewingContext) TextButton(actions.latestMessages, Modifier.fillMaxWidth().testTag("messages-latest")) { Text("Вернуться к новым сообщениям") }
         if (selecting) {
             MessageSelectionToolbar(selectedCount, showBack, compactHeight, !state.bulkDeleting, onDeleteSelection)
@@ -671,6 +670,91 @@ private fun ConversationDetail(state: MessagingUiState, actions: MessagingAction
             if (onNewChat != null && !compactHeight) ThreadCreateAction(state.busy, onNewChat)
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             if (conversation != null) MessageComposer(state, actions, compactHeight, showBack, composerFocus)
+        }
+    }
+}
+
+@Composable
+private fun MessageHistory(
+    conversationId: String,
+    selfId: String,
+    history: MessagingLoad<List<ChatMessage>>,
+    pending: List<LocalOutgoingMessage>,
+    detailStatus: MessagingLoad<ChatConversation>?,
+    error: String?,
+    notice: String?,
+    focusedMessageId: String?,
+    hasMore: Boolean,
+    viewingContext: Boolean,
+    operationsBusy: Boolean,
+    actions: MessagingActions,
+    showBack: Boolean,
+    selection: Set<String>?,
+    onToggleMessage: (String) -> Unit,
+    onMessageMenu: (ChatMessage, Rect?) -> Unit,
+    modifier: Modifier,
+) {
+    val selecting = selection != null
+    val messages = remember(history.data) { history.data.orEmpty().sortedByDescending { it.sequence } }
+    val localMessages = remember(pending) { pending.sortedByDescending { it.createdAt } }
+    val scroll = key(selfId, conversationId) { rememberLazyListState() }
+    val showNotice = error != null || notice != null
+    val showStatus = detailStatus != null &&
+        (detailStatus.loading || detailStatus.error != null || history.loading || history.error != null)
+    val precedingRows = localMessages.size + (if (showNotice) 1 else 0) + (if (showStatus) 1 else 0)
+    LaunchedEffect(scroll, focusedMessageId, messages, precedingRows) {
+        val id = focusedMessageId ?: return@LaunchedEffect
+        val index = messages.indexOfFirst { it.id == id }
+        if (index >= 0) scroll.scrollToItem(index + precedingRows)
+    }
+    LaunchedEffect(scroll, messages.firstOrNull()?.id, localMessages.firstOrNull()?.clientRequestId) {
+        if (!viewingContext && (localMessages.isNotEmpty() || messages.isNotEmpty() &&
+                (scroll.firstVisibleItemIndex <= 1 || messages.first().senderId == selfId))) {
+            scroll.scrollToItem(0)
+        }
+    }
+    val zone = ZoneId.systemDefault()
+    LazyColumn(
+        state = scroll,
+        reverseLayout = true,
+        modifier = modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).testTag("message-history"),
+        contentPadding = PaddingValues(start = if (showBack) 12.dp else 24.dp, end = if (showBack) 12.dp else 24.dp,
+            top = if (showBack) 18.dp else 20.dp, bottom = if (showBack) 8.dp else 12.dp),
+        verticalArrangement = Arrangement.spacedBy(if (selecting) 7.dp else if (showBack) 14.dp else 18.dp, Alignment.Top),
+    ) {
+        if (showNotice) item("workspace-notice") { MessagingNotice(error, notice, actions.clearMessage) }
+        if (showStatus) item("history-status") {
+            Column {
+                LoadingStatus(detailStatus.loading, detailStatus.error, actions.refreshMessages)
+                LoadingStatus(history.loading, history.error, actions.refreshMessages)
+            }
+        }
+        if (messages.isEmpty() && localMessages.isEmpty() && history.data != null && !history.loading && history.error == null) {
+            item("history-empty") { EmptyChat("Начните разговор") }
+        }
+        items(localMessages, key = { "local:${it.clientRequestId}" }, contentType = { "local-message" }) { message ->
+            LocalMessageBubble(message, actions, showBack)
+        }
+        itemsIndexed(messages, key = { _, message -> "message:${message.id}" },
+            contentType = { _, message -> message.kind }) { index, message ->
+            Column(verticalArrangement = Arrangement.spacedBy(if (showBack) 14.dp else 18.dp)) {
+                val previous = messages.getOrNull(index + 1)?.createdAt
+                val day = remember(message.createdAt, zone) { message.createdAt.atZone(zone).toLocalDate() }
+                val previousDay = remember(previous, zone) { previous?.atZone(zone)?.toLocalDate() }
+                if (day != previousDay) {
+                    Text(chatDateLabel(day), Modifier.fillMaxWidth(), fontSize = 10.sp, lineHeight = 15.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                    if (showBack || selecting) Text(if (selecting) "Нажмите на сообщения для выбора" else "Удерживайте сообщение, чтобы открыть действия",
+                        Modifier.fillMaxWidth(), fontSize = 11.sp, lineHeight = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                }
+                MessageBubble(message, selfId, operationsBusy, actions, showBack, focusedMessageId == message.id,
+                    selecting = selecting, selected = message.id in selection.orEmpty(),
+                    onSelect = { onToggleMessage(message.id) }, onMenu = { onMessageMenu(message, it) })
+            }
+        }
+        if (hasMore) item("history-more") {
+            MoreButton("Предыдущие сообщения", "messages-more", history.loading, actions.moreMessages)
         }
     }
 }
@@ -937,6 +1021,7 @@ private fun CallHistoryBubble(call: DirectCallHistory, selfId: String, createdAt
 private fun MessageComposer(state: MessagingUiState, actions: MessagingActions, compactHeight: Boolean, compactWidth: Boolean,
     focusRequester: FocusRequester) {
     val busy = state.sending || state.attachmentBusy
+    val attachments = state.attachments.takeIf { state.editing == null }.orEmpty()
     val hasContext = state.editing != null || state.replyTo != null || state.attachments.isNotEmpty() || state.attachmentBusy || state.pendingSend
     var contextOpen by remember(state.selectedId) { mutableStateOf(false) }
     val fieldLabel = if (state.editing != null) "Изменить сообщение" else "Сообщение"
@@ -956,7 +1041,7 @@ private fun MessageComposer(state: MessagingUiState, actions: MessagingActions, 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(if (compactHeight) 4.dp else 10.dp)) {
             IconButton(onClick = actions.pickAttachment, enabled = !busy && !state.pendingSend && state.editing == null, modifier = Modifier.testTag("message-attach")) { Icon(CallIcons.Paperclip, "Прикрепить файл", Modifier.size(20.dp)) }
             if (compactHeight && hasContext) IconButton(onClick = { contextOpen = true }, modifier = Modifier.testTag("message-compose-context")) {
-                BadgedBox(badge = { if (state.attachments.isNotEmpty()) Badge { Text(state.attachments.size.toString()) } }) {
+                BadgedBox(badge = { if (attachments.isNotEmpty()) Badge { Text(attachments.size.toString()) } }) {
                     Icon(if (state.replyTo != null) Icons.AutoMirrored.Outlined.Reply else if (state.editing != null) Icons.Outlined.Edit else Icons.Outlined.MoreHoriz, "Ответ, вложения и состояние отправки")
                 }
             }
@@ -976,7 +1061,7 @@ private fun MessageComposer(state: MessagingUiState, actions: MessagingActions, 
                         fontSize = 13.sp, lineHeight = 20.sp, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     field()
                 } })
-            FilledIconButton(onClick = actions.send, enabled = !busy && (state.draft.isNotBlank() || state.attachments.isNotEmpty() || state.pendingSend),
+            FilledIconButton(onClick = actions.send, enabled = !busy && (state.draft.isNotBlank() || attachments.isNotEmpty() || state.pendingSend),
                 shape = RoundedCornerShape(14.dp), modifier = Modifier.size(48.dp).testTag("message-send"),
                 colors = IconButtonDefaults.filledIconButtonColors(disabledContainerColor = colors.primary.copy(alpha = .42f),
                     disabledContentColor = colors.onPrimary)) {
@@ -1003,7 +1088,7 @@ private fun MessageComposeContext(state: MessagingUiState, actions: MessagingAct
             IconButton(onClick = actions.cancelCompose, enabled = !busy && !state.pendingSend, modifier = Modifier.testTag("message-cancel-compose")) { Icon(Icons.Outlined.Close, "Отменить ответ или редактирование") }
         }
     }
-    state.attachments.forEach { attachment ->
+    state.attachments.takeIf { state.editing == null }.orEmpty().forEach { attachment ->
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("pending-attachment-${attachment.id}")) {
             Icon(Icons.Outlined.AttachFile, null)
             Text("${attachment.filename} · ${sizeLabel(attachment.size)}", Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
@@ -1405,9 +1490,14 @@ internal fun memberCountLabel(count: Int): String = "$count " + when {
     count % 10 in 2..4 -> "участника"
     else -> "участников"
 }
-private fun timeLabel(at: Instant): String = at.atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("HH:mm", Locale.forLanguageTag("ru")))
-
 private val chatLocale = Locale.forLanguageTag("ru")
+private val chatTimeFormat = DateTimeFormatter.ofPattern("HH:mm", chatLocale)
+private val chatWeekdayFormat = DateTimeFormatter.ofPattern("EEE", chatLocale)
+private val chatShortDateFormat = DateTimeFormatter.ofPattern("dd.MM.yy", chatLocale)
+private val chatDayFormat = DateTimeFormatter.ofPattern("d MMMM", chatLocale)
+private val chatDateTimeFormat = DateTimeFormatter.ofPattern("d MMM yyyy, HH:mm", chatLocale)
+
+private fun timeLabel(at: Instant): String = at.atZone(ZoneId.systemDefault()).format(chatTimeFormat)
 
 private fun conversationTimeLabel(at: Instant): String {
     val date = at.atZone(ZoneId.systemDefault()).toLocalDate()
@@ -1415,21 +1505,21 @@ private fun conversationTimeLabel(at: Instant): String {
     return when {
         date == today -> timeLabel(at)
         date == today.minusDays(1) -> "Вчера"
-        date in today.minusDays(6)..today -> date.format(DateTimeFormatter.ofPattern("EEE", chatLocale)).replaceFirstChar { it.titlecase(chatLocale) }
-        else -> date.format(DateTimeFormatter.ofPattern("dd.MM.yy", chatLocale))
+        date in today.minusDays(6)..today -> date.format(chatWeekdayFormat).replaceFirstChar { it.titlecase(chatLocale) }
+        else -> date.format(chatShortDateFormat)
     }
 }
 
 private fun chatDateLabel(date: LocalDate): String {
     val today = LocalDate.now()
-    val day = date.format(DateTimeFormatter.ofPattern("d MMMM", chatLocale))
+    val day = date.format(chatDayFormat)
     return when (date) {
         today -> "Сегодня, $day"
         today.minusDays(1) -> "Вчера, $day"
         else -> if (date.year == today.year) day else "$day ${date.year}"
     }
 }
-private fun dateLabel(at: Instant): String = at.atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("d MMM yyyy, HH:mm", Locale.forLanguageTag("ru")))
+private fun dateLabel(at: Instant): String = at.atZone(ZoneId.systemDefault()).format(chatDateTimeFormat)
 internal fun sizeLabel(bytes: Long): String = when { bytes >= 1024 * 1024 -> String.format(Locale.forLanguageTag("ru"), "%.1f МБ", bytes / (1024.0 * 1024)); bytes >= 1024 -> String.format(Locale.forLanguageTag("ru"), "%.1f КБ", bytes / 1024.0); else -> "$bytes Б" }
 internal fun roleLabel(role: String): String = when (role) { "owner" -> "Владелец"; "admin" -> "Администратор"; else -> "Участник" }
 private fun notificationLabel(type: String): String = when {

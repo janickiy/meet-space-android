@@ -96,6 +96,10 @@ internal class NegotiationGate {
         if (pending != null || wanted <= answered && local <= answeredLocal) return null
         return Pending(UUID.randomUUID().toString(), wanted, local).also { pending = it }
     }
+    fun awaitingAnswer(reply: String?): Boolean {
+        val offer = pending ?: return false
+        return offer.ready == null && offer.request.isNotEmpty() && offer.request == reply
+    }
     fun acknowledge(request: String): Boolean {
         val p = pending ?: return false
         if (p.ready != request) return false

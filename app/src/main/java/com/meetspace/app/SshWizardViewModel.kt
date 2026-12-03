@@ -63,6 +63,7 @@ class SshWizardViewModel(
         mutableState.value = state.value.copy(request = request, identity = null, report = null, keyLoaded = false)
         execute("Получение публичного ключа сервера…") {
             val identity = repository.inspectHost(request.endpoint)
+            currentCoroutineContext().ensureActive()
             if (identity.trust != SshTrust.TRUSTED || installationAccess?.isValidFor(request, identity.key) == false) clearInstallationAccess()
             publish(state.value.copy(identity = identity, step = if (identity.trust == SshTrust.TRUSTED) SshWizardStep.AUTH else SshWizardStep.VERIFY_HOST))
         }

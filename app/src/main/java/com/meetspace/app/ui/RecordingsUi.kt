@@ -9,7 +9,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
@@ -63,7 +62,11 @@ fun RecordingsWorkspace(state: RecordingsUiState, actions: RecordingsActions, on
 @Composable
 private fun RecordingMeetings(state: RecordingsUiState, actions: RecordingsActions) {
     var query by remember { mutableStateOf("") }
-    val meetings = state.meetings.data?.items.orEmpty().filter { it.title.contains(query.trim(), ignoreCase = true) }
+    val loadedMeetings = state.meetings.data?.items.orEmpty()
+    val text = query.trim()
+    val meetings = remember(loadedMeetings, text) {
+        if (text.isEmpty()) loadedMeetings else loadedMeetings.filter { it.title.contains(text, ignoreCase = true) }
+    }
     LazyColumn(Modifier.fillMaxSize().testTag("recordings-meetings"), verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
         if (state.error != null || state.notice != null || state.download != null) item { RecordingMessages(state, actions) }
         item { Text("К важному разговору можно вернуться.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -97,9 +100,9 @@ private fun RecordingMeetings(state: RecordingsUiState, actions: RecordingsActio
 @Composable
 internal fun RecordingMessages(state: RecordingsUiState, actions: RecordingsActions) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        state.error?.let { RecordingCard { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }); TextButton(actions.clearMessage) { Text("Закрыть сообщение") } } }
+        state.error?.let { WorkspaceCard { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }); TextButton(actions.clearMessage) { Text("Закрыть сообщение") } } }
         state.notice?.let { Text(it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("recording-notice")) }
-        state.download?.let { download -> RecordingCard {
+        state.download?.let { download -> WorkspaceCard {
             Text("Скачивание записи", style = MaterialTheme.typography.titleMedium)
             Text(download.filename, maxLines = 2, overflow = TextOverflow.Ellipsis)
             val total = download.totalBytes
@@ -132,13 +135,8 @@ internal fun <T> RecordingLoad(load: RecordingsLoad<T>, retry: () -> Unit) {
     } }
 }
 
-@Composable
-internal fun RecordingCard(content: @Composable ColumnScope.() -> Unit) {
-    Card(shape = MeetSpaceTokens.CardShape, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
-    }
-}
-
-internal fun recordingTime(value: Instant): String = DateTimeFormatter.ofPattern("d MMMM yyyy · HH:mm", Locale.forLanguageTag("ru")).withZone(ZoneId.systemDefault()).format(value)
+private val recordingDateTime = DateTimeFormatter.ofPattern("d MMMM yyyy · HH:mm", Locale.forLanguageTag("ru"))
+internal fun recordingTime(value: Instant, zone: ZoneId = ZoneId.systemDefault()): String =
+    recordingDateTime.format(value.atZone(zone))
 internal fun recordingDuration(seconds: Long): String = if (seconds >= 3600) "%d:%02d:%02d".format(Locale.ROOT, seconds / 3600, (seconds / 60) % 60, seconds % 60) else "%d:%02d".format(Locale.ROOT, seconds / 60, seconds % 60)
 internal fun recordingSize(bytes: Long): String = if (bytes >= 1024L * 1024) String.format(Locale.forLanguageTag("ru"), "%.1f МБ", bytes.toDouble() / (1024 * 1024)) else if (bytes >= 1024) String.format(Locale.forLanguageTag("ru"), "%.1f КБ", bytes.toDouble() / 1024) else "$bytes Б"

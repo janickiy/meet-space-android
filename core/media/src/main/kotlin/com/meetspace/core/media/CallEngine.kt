@@ -8,6 +8,7 @@ import android.media.projection.MediaProjection
 import androidx.core.content.ContextCompat
 import com.meetspace.core.data.*
 import com.meetspace.core.model.AppFailure
+import com.meetspace.core.model.FailureKind
 import com.meetspace.core.model.Meeting
 import java.time.Instant
 import java.util.UUID
@@ -16,6 +17,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.selects.select
 import kotlinx.serialization.json.*
 import org.webrtc.*
@@ -50,6 +53,10 @@ class CallEngine(
     private val activeDirectIntent = java.util.concurrent.atomic.AtomicReference<DirectIntent?>()
     private val mutable = MutableStateFlow(CallState())
     val state = mutable.asStateFlow()
+
+    /** Frame counters and RMS samples are consumed separately from screen state. */
+    val presentationState = state.map { it.withoutTelemetry() }.distinctUntilChanged()
+    val microphoneLevels = state.map { it.microphoneLevels }.distinctUntilChanged()
     private val mutableMicrophoneLevel = MutableStateFlow(0f)
     /** Current local microphone level, separate from the slower speaking-state statistics. */
     val localMicrophoneLevel = mutableMicrophoneLevel.asStateFlow()
@@ -91,6 +98,7 @@ class CallEngine(
     private var micSource: AudioSource? = null
     private var micTrack: AudioTrack? = null
     private var cameraCapture: VideoCapturer? = null
+    private var cameraEvents: CameraVideoCapturer.CameraEventsHandler? = null
     private var cameraHelper: SurfaceTextureHelper? = null
     private var cameraSource: VideoSource? = null
     private var cameraTrack: VideoTrack? = null
@@ -292,37 +300,57 @@ class CallEngine(
             if (intent != callIntent.get() || !sameCall(target) || state.value.phase != CallPhase.CONNECTED || !wanted) return@enqueue
             // Pending device actions belong to the media session that is about to close.
             deviceIntent.incrementAndGet()
-            screenIntent.incrementAndGet()
             reconnect()
         }
     }
-    fun microphone(enabled: Boolean) { val intent = callIntent.get(); val devices = deviceIntent.get(); val target = state.value; enqueueForCall(target) {
-        if (intent != callIntent.get() || devices != deviceIntent.get() || !sameCall(target)) return@enqueueForCall
-        if (enabled && (state.value.microphoneBlocked || !permission(Manifest.permission.RECORD_AUDIO))) {
-            notice("Разрешите доступ к микрофону."); return@enqueueForCall
+    /** Bind UI actions to both the displayed call and the current lifecycle before queueing. */
+    private fun deviceCommand(expectedDirectCallId: String?, expectedConferenceId: String?, action: suspend () -> Unit) {
+        val intent = callIntent.get()
+        val devices = deviceIntent.get()
+        val target = state.value
+        if (expectedConferenceId != null && target.conferenceId != expectedConferenceId) return
+        if ((expectedConferenceId != null || expectedDirectCallId != null) && target.directCallId != expectedDirectCallId) return
+        enqueueForCall(target) {
+            if (intent == callIntent.get() && devices == deviceIntent.get() && sameCall(target)) action()
         }
-        if (state.value.phase !in setOf(CallPhase.PREJOIN, CallPhase.CONNECTED)) return@enqueueForCall
-        mutable.value = state.value.copy(microphone = enabled, error = null)
-        if (pc != null) { replaceMic(enabled); changed() }
-    } }
-    fun camera(enabled: Boolean) { val intent = callIntent.get(); val devices = deviceIntent.get(); val target = state.value; enqueueForCall(target) {
-        if (intent != callIntent.get() || devices != deviceIntent.get() || !sameCall(target)) return@enqueueForCall
-        if (enabled && (state.value.cameraBlocked || !permission(Manifest.permission.CAMERA))) {
-            notice("Разрешите доступ к камере."); return@enqueueForCall
-        }
-        if (state.value.phase !in setOf(CallPhase.PREJOIN, CallPhase.CONNECTED)) return@enqueueForCall
-        ensureFactory()
-        try { replaceCamera(enabled) }
-        catch (_: Exception) { replaceCamera(false); notice("Камера недоступна. Можно войти без видео или повторить включение.") }
-        changed()
-    } }
-    fun switchCamera() = enqueue {
-        (cameraCapture as? CameraVideoCapturer)?.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
-            override fun onCameraSwitchDone(front: Boolean) = Unit
-            override fun onCameraSwitchError(error: String) { enqueue { notice("Не удалось переключить камеру.") } }
-        })
     }
-    fun audioRoute(id: Int) = enqueue { if (!audio.select(id)) notice("Аудиоустройство недоступно. Проверьте подключение гарнитуры.") }
+    fun microphone(enabled: Boolean, expectedDirectCallId: String? = null, expectedConferenceId: String? = null) =
+        deviceCommand(expectedDirectCallId, expectedConferenceId) {
+            if (state.value.phase !in setOf(CallPhase.PREJOIN, CallPhase.CONNECTED)) return@deviceCommand
+            if (enabled && (state.value.microphoneBlocked || !permission(Manifest.permission.RECORD_AUDIO))) {
+                notice("Разрешите доступ к микрофону."); return@deviceCommand
+            }
+            if (state.value.microphone == enabled && (pc == null || (micTrack != null) == enabled)) return@deviceCommand
+            mutable.value = state.value.copy(microphone = enabled, error = null)
+            if (pc != null) { replaceMic(enabled); changed() }
+        }
+    fun camera(enabled: Boolean, expectedDirectCallId: String? = null, expectedConferenceId: String? = null) =
+        deviceCommand(expectedDirectCallId, expectedConferenceId) {
+            if (state.value.phase !in setOf(CallPhase.PREJOIN, CallPhase.CONNECTED)) return@deviceCommand
+            if (enabled && (state.value.cameraBlocked || !permission(Manifest.permission.CAMERA))) {
+                notice("Разрешите доступ к камере."); return@deviceCommand
+            }
+            if (state.value.camera == enabled && (cameraCapture != null) == enabled) return@deviceCommand
+            if (enabled) ensureFactory()
+            try { replaceCamera(enabled) }
+            catch (_: Exception) { replaceCamera(false); notice("Камера недоступна. Можно войти без видео или повторить включение.") }
+            changed()
+        }
+    fun switchCamera(expectedDirectCallId: String? = null, expectedConferenceId: String? = null) =
+        deviceCommand(expectedDirectCallId, expectedConferenceId) {
+            val owner = cameraCapture as? CameraVideoCapturer ?: return@deviceCommand
+            owner.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
+                override fun onCameraSwitchDone(front: Boolean) = Unit
+                override fun onCameraSwitchError(error: String) {
+                    enqueue { if (cameraCapture === owner) notice("Не удалось переключить камеру.") }
+                }
+            })
+        }
+    fun audioRoute(id: Int, expectedDirectCallId: String? = null, expectedConferenceId: String? = null) =
+        deviceCommand(expectedDirectCallId, expectedConferenceId) {
+            if (state.value.phase == CallPhase.CONNECTED && !audio.select(id))
+                notice("Аудиоустройство недоступно. Проверьте подключение гарнитуры.")
+        }
 
     /** Coalesce slider changes while signaling is busy; never open capture from a preference. */
     fun configureDevices(settings: CallDeviceSettings) {
@@ -396,14 +424,23 @@ class CallEngine(
 
     /** Called only after the service has entered foreground with a fresh Android consent Intent. */
     fun startScreen(consent: Intent, expectedConferenceId: String? = null, expectedDirectCallId: String? = null) {
-        val intent = screenIntent.get(); enqueue {
-        // A stopped foreground request may still be waiting behind another command.
-        // Never consume its old consent after the service/user has already stopped it.
-        if (intent != screenIntent.get()) return@enqueue
-        if (!matchesScreenContext(expectedConferenceId, expectedDirectCallId) || state.value.phase != CallPhase.CONNECTED ||
+        val intent = screenIntent.get()
+        val requestedSession = screenSession
+        val accepted = offer {
+            // An explicit service stop has already released its foreground notification.
+            if (intent != screenIntent.get()) return@offer
+            // Reconnect also invalidates consent, but the pending service still needs to be stopped.
+            if (requestedSession != screenSession || !matchesScreenContext(expectedConferenceId, expectedDirectCallId) ||
+                state.value.phase != CallPhase.CONNECTED ||
                 state.value.screenBlocked || state.value.cameraBlocked || screenCapture != null) {
-            onProjectionStopped(); return@enqueue
+                onProjectionStopped()
+                return@offer
+            }
+            startScreenInternal(consent)
         }
+        if (!accepted) onProjectionStopped()
+    }
+    private suspend fun startScreenInternal(consent: Intent) {
         val epoch = generation
         val session = ++screenSession
         val conference = state.value.conferenceId
@@ -445,10 +482,10 @@ class CallEngine(
             stopScreenInternal()
             android.util.Log.w("MeetSpaceCall", "screen_start_failed: ${error.javaClass.simpleName}")
             notice("Не удалось запустить демонстрацию. Повторите её с новым разрешением Android.")
-            return@enqueue
+            return
         }
         changed()
-    } }
+    }
     fun stopScreen(expectedConferenceId: String? = null, expectedDirectCallId: String? = null) {
         val target = state.value
         if (!matchesScreenContext(expectedConferenceId, expectedDirectCallId)) return
@@ -628,7 +665,6 @@ class CallEngine(
             }
             "ack" -> {
                 if (d.string("type") == "media.ready" && event.reply?.let(gate::acknowledge) == true) {
-                    timer?.cancel()
                     if (pc?.connectionState() == PeerConnection.PeerConnectionState.CONNECTED) connected()
                     else deadline(30_000, "ICE-соединение не установилось. Проверьте доступность STUN/TURN.")
                     negotiate()
@@ -640,21 +676,24 @@ class CallEngine(
                     code in setOf("media_unavailable", "media_limit_exceeded", "media_ownership_lost", "media_peer_not_found")) {
                     reconnect(); return
                 }
-                if (event.reply == gate.pending?.request && d.string("code") in setOf("screen_sharing_conflict", "media_policy_blocked")) {
+                if (gate.awaitingAnswer(event.reply) && code in setOf("screen_sharing_conflict", "media_policy_blocked")) {
                     pc?.description(SessionDescription(SessionDescription.Type.ROLLBACK, ""), true)
                     gate.rollback(); stopScreenInternal()
                     if (d.string("code") == "media_policy_blocked") { replaceMic(false); replaceCamera(false) }
                     notice(if (d.string("code") == "screen_sharing_conflict") "Экран уже показывает другой участник." else "Организатор ограничил передачу устройств.")
                     negotiate(); return
                 }
-                if (event.reply in listOfNotNull(joinRequest, gate.pending?.request, gate.pending?.ready)) fail("Медиасервис отклонил подключение. Проверьте допуск и повторите.")
+                val reply = event.reply ?: return
+                if (reply == joinRequest || gate.awaitingAnswer(reply) || reply == gate.pending?.ready) {
+                    fail("Медиасервис отклонил подключение. Проверьте допуск и повторите.")
+                }
             }
             else -> {
                 if (!event.type.startsWith("media.") || pc == null || d.string("mediaPeerId") != peerId) return
                 when (event.type) {
                     "media.answer" -> {
                         val pending = gate.pending ?: return
-                        if (d.string("negotiationId") != pending.id || event.reply != pending.request || pending.ready != null) return
+                        if (!gate.awaitingAnswer(event.reply) || d.string("negotiationId") != pending.id) return
                         val answer = RemoteSdpTracks.prepare(d.string("sdp"))
                         pc!!.description(SessionDescription(SessionDescription.Type.ANSWER, answer.description), false)
                         remoteTracksByMid = answer.tracksByMid
@@ -781,8 +820,7 @@ class CallEngine(
             if (!permission(Manifest.permission.CAMERA)) replaceCamera(false)
             else try { replaceCamera(true) }
             catch (_: Exception) { replaceCamera(false); notice("Камера недоступна. Можно разговаривать без видео.") }
-        }
-        cameraTrack?.let { setSource("camera", it) }
+        } else cameraTrack?.let { setSource("camera", it) }
         mutable.value = state.value.copy(status = "Согласуем медиасвязь…")
     }
     private fun setSource(source: String, track: MediaStreamTrack?) {
@@ -797,12 +835,20 @@ class CallEngine(
         stopLocalMicrophoneMeter()
         val effective = enabled && permission(Manifest.permission.RECORD_AUDIO) && !state.value.microphoneBlocked
         setSource("microphone", null)
-        micTrack?.dispose(); micTrack = null
-        micSource?.dispose(); micSource = null
-        audioModule?.setMicrophoneMute(!effective); audioModule?.setAudioRecordEnabled(effective)
+        releaseMedia("micTrack") { micTrack?.dispose() }; micTrack = null
+        releaseMedia("micSource") { micSource?.dispose() }; micSource = null
+        if (effective) {
+            audioModule?.setMicrophoneMute(false)
+            audioModule?.setAudioRecordEnabled(true)
+        } else {
+            releaseMedia("microphoneMute") { audioModule?.setMicrophoneMute(true) }
+            releaseMedia("audioRecord") { audioModule?.setAudioRecordEnabled(false) }
+        }
         if (effective && pc != null) {
             micSource = factory!!.createAudioSource(MediaConstraints())
-            micTrack = factory!!.createAudioTrack(id(), micSource).also { setSource("microphone", it) }
+            // setTrack(..., false) never transfers ownership, including when publication fails.
+            micTrack = factory!!.createAudioTrack(id(), micSource)
+            setSource("microphone", micTrack)
             applyMicrophoneSettings()
         }
         mutable.value = state.value.copy(microphone = effective)
@@ -810,22 +856,45 @@ class CallEngine(
         pruneSpeakers()
         startLocalMicrophoneMeter()
     }
+    // Camera2 opens asynchronously. Only failures from the currently owned capturer
+    // may withdraw a publication. onCameraClosed is also emitted during a normal switch.
+    private inner class CameraEvents : CameraVideoCapturer.CameraEventsHandler {
+        override fun onCameraError(error: String) = unavailable()
+        override fun onCameraDisconnected() = unavailable()
+        override fun onCameraFreezed(error: String) = unavailable()
+        override fun onCameraOpening(name: String) = Unit
+        override fun onFirstFrameAvailable() = Unit
+        override fun onCameraClosed() = Unit
+
+        private fun unavailable() {
+            enqueue {
+                if (cameraEvents !== this@CameraEvents) return@enqueue
+                replaceCamera(false)
+                notice("Камера недоступна. Можно продолжить без видео или включить её снова.")
+                changed()
+            }
+        }
+    }
     private fun replaceCamera(enabled: Boolean) {
+        cameraEvents = null
         setSource("camera", null)
         mutable.value.localVideo?.close()
         mutable.value = state.value.copy(camera = false, localVideo = null)
-        runCatching { cameraCapture?.stopCapture() }; cameraCapture?.dispose(); cameraCapture = null
-        cameraTrack?.dispose(); cameraTrack = null
-        cameraSource?.dispose(); cameraSource = null
-        cameraHelper?.dispose(); cameraHelper = null
+        releaseMedia("cameraStop") { cameraCapture?.stopCapture() }
+        releaseMedia("cameraCapture") { cameraCapture?.dispose() }; cameraCapture = null
+        releaseMedia("cameraTrack") { cameraTrack?.dispose() }; cameraTrack = null
+        releaseMedia("cameraSource") { cameraSource?.dispose() }; cameraSource = null
+        releaseMedia("cameraHelper") { cameraHelper?.dispose() }; cameraHelper = null
         if (!enabled) return
         val enumerator: CameraEnumerator = if (Camera2Enumerator.isSupported(context)) Camera2Enumerator(context) else Camera1Enumerator(false)
         val device = enumerator.deviceNames.firstOrNull { if (deviceSettings.camera == "BACK") enumerator.isBackFacing(it) else enumerator.isFrontFacing(it) } ?: enumerator.deviceNames.firstOrNull()
             ?: throw IllegalStateException("Камера недоступна")
-        val capture = enumerator.createCapturer(device, null) ?: throw IllegalStateException("Камера недоступна")
+        val events = CameraEvents()
+        val capture = enumerator.createCapturer(device, events) ?: throw IllegalStateException("Камера недоступна")
+        cameraEvents = events
         cameraCapture = capture
         val source = factory!!.createVideoSource(false); cameraSource = source
-        val helper = SurfaceTextureHelper.create("MeetSpace-camera", egl!!.eglBaseContext); cameraHelper = helper
+        val helper = checkNotNull(SurfaceTextureHelper.create("MeetSpace-camera", egl!!.eglBaseContext)); cameraHelper = helper
         capture.initialize(helper, context, source.capturerObserver)
         capture.startCapture(captureWidth, captureHeight, captureFps)
         val track = factory!!.createVideoTrack(id(), source); cameraTrack = track
@@ -927,7 +996,7 @@ class CallEngine(
         mutable.value = state.value.copy(videos = videos)
     }
     private suspend fun connected() {
-        timer?.cancel(); attempts = 0
+        cancelDeadline(); attempts = 0
         mutable.value = state.value.copy(phase = CallPhase.CONNECTED, status = "На связи")
         startLocalMicrophoneMeter()
         startRemoteMicrophoneMeters()
@@ -1059,9 +1128,23 @@ class CallEngine(
         if (ids != state.value.activeSpeakerIds || levels != state.value.microphoneLevels)
             mutable.value = state.value.copy(activeSpeakerIds = ids, microphoneLevels = levels)
     }
+    private fun cancelDeadline() {
+        timer?.cancel()
+        timer = null
+    }
     private fun deadline(delayMs: Long, message: String?) {
-        timer?.cancel(); val epoch = generation
-        timer = scope.launch { delay(delayMs); callback(epoch) { if (message == null) reconnect() else fail(message) } }
+        cancelDeadline()
+        val epoch = generation
+        timer = scope.launch {
+            val owner = coroutineContext.job
+            delay(delayMs)
+            callback(epoch) {
+                // A previous timeout may already be queued behind an answer or a newer offer.
+                if (timer !== owner) return@callback
+                timer = null
+                if (message == null) reconnect() else fail(message)
+            }
+        }
     }
     private suspend fun reconnect() {
         if (!wanted) return
@@ -1078,23 +1161,39 @@ class CallEngine(
         val epoch = generation
         reconnectJob = scope.launch {
             delay(2000L * attempts)
-            callback(epoch) { try { open() } catch (_: Exception) { reconnect() } }
+            callback(epoch) {
+                // executeCommand handles cancellation, terminal failures and retryable CallDisconnected.
+                try { open() }
+                catch (error: AppFailure) {
+                    if (error.kind !in setOf(FailureKind.NETWORK, FailureKind.TIMEOUT, FailureKind.UNAVAILABLE)) throw error
+                    reconnect()
+                }
+                catch (_: java.io.IOException) { reconnect() }
+            }
+        }
+    }
+    /** A failed native release must not interrupt teardown or cause a second disposal of the same handle. */
+    private inline fun releaseMedia(owner: String, release: () -> Unit) {
+        try { release() } catch (error: Exception) {
+            android.util.Log.w("MeetSpaceCall", "release_failed: $owner ${error.javaClass.simpleName}")
         }
     }
     private fun closeNetwork() {
         stopLocalMicrophoneMeter()
         remoteMeterJob?.cancel(); remoteMeterJob = null
         generation++
-        timer?.cancel(); timer = null; reader?.cancel(); reader = null
+        cancelDeadline(); reader?.cancel(); reader = null
         statsJob?.cancel(); statsJob = null; reconnectJob?.cancel(); reconnectJob = null
         statsPending = false; statsTickQueued.set(false); nextDiagnosticsMs = 0; speaking.clear()
         credentialTimer?.cancel(); credentialTimer = null
         if (joinRequest.isNotEmpty()) runCatching { send("media.leave", if (peerId.isBlank()) buildJsonObject {} else peerData()) }
-        signaling?.close(); signaling = null
-        received.values.forEach { it.feed.close() }; received.clear(); remoteTracksByMid = emptyMap()
+        releaseMedia("signaling") { signaling?.close() }; signaling = null
+        received.values.forEach { releaseMedia("videoFeed") { it.feed.close() } }; received.clear(); remoteTracksByMid = emptyMap()
         remoteMicrophones = emptyMap()
-        receivedAudio.values.forEach { it.close() }; receivedAudio.clear()
-        peerTransceivers = emptyList(); slots.clear(); pc?.close(); pc?.dispose(); pc = null
+        receivedAudio.values.forEach { releaseMedia("audioSink") { it.close() } }; receivedAudio.clear()
+        peerTransceivers = emptyList(); slots.clear()
+        // PeerConnection.dispose() also calls close() in the pinned WebRTC SDK.
+        releaseMedia("peerConnection") { pc?.dispose() }; pc = null
         peerId = ""; connectionId = ""; joinRequest = ""; hasRemote = false; hasOffer = false
         remoteIce.clear(); localIce.clear(); seenIce.clear(); gate = NegotiationGate(); catalog = emptyList()
         catalogRevision = -1; policyVersion = -1; presenceSequence = 0
@@ -1102,10 +1201,10 @@ class CallEngine(
     }
     private fun disposeAll() {
         closeNetwork(); replaceMic(false); replaceCamera(false); stopScreenInternal()
-        audio.close()
-        factory?.dispose(); factory = null
-        audioModule?.release(); audioModule = null; preferredInputId = null
-        egl?.release(); egl = null
+        releaseMedia("audio") { audio.close() }
+        releaseMedia("factory") { factory?.dispose() }; factory = null
+        releaseMedia("audioModule") { audioModule?.release() }; audioModule = null; preferredInputId = null
+        releaseMedia("egl") { egl?.release() }; egl = null
     }
     private fun fail(message: String) {
         wanted = false

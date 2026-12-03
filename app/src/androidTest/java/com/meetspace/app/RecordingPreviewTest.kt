@@ -24,6 +24,7 @@ import java.io.OutputStream
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
@@ -33,6 +34,24 @@ import org.junit.Test
 
 class RecordingPreviewTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun cancellationDuringDecodeRecyclesOnlyTheUnpublishedPoster() = runBlocking {
+        val lease = PreviewAccess(preview, byteArrayOf(1))
+        val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        lateinit var loading: kotlinx.coroutines.Deferred<Bitmap?>
+        val loader = RecordingPreviewLoader(open = { _, _ -> lease }, isCurrent = { true }, decode = {
+            loading.cancel()
+            bitmap
+        })
+        try {
+            loading = async(start = CoroutineStart.LAZY) { loader.load(record, preview) }
+            loading.join()
+            assertTrue(loading.isCancelled)
+            assertTrue(lease.closed.get())
+            assertEquals(0, loader.cachedBytes)
+            assertTrue(bitmap.isRecycled)
+        } finally { loader.close(); if (!bitmap.isRecycled) bitmap.recycle() }
+    }
 
     @Test fun jpegPosterUsesScopedAccessOffMainAndHasBoundedMemoryCache() = runBlocking {
         val bytes = jpeg()
@@ -129,6 +148,31 @@ class RecordingPreviewTest {
             compose.onNodeWithTag("recording-cover-${record.id}").assertDoesNotExist()
             compose.onNodeWithTag("recording-cover-placeholder-audio").assertIsDisplayed()
         } finally { loader.close() }
+    }
+
+    @Test fun switchingAccountClearsPosterBeforeSameRecordingIdFinishesLoading() {
+        val bytes = jpeg()
+        val finish = CompletableDeferred<Unit>()
+        val first = RecordingPreviewLoader(open = { _, file -> PreviewAccess(file, bytes) }, isCurrent = { true })
+        val second = RecordingPreviewLoader(open = { _, file -> PreviewAccess(file, bytes, beforeCopy = { finish.await() }) }, isCurrent = { true })
+        var current by mutableStateOf(first)
+        val cover = "recording-cover-${record.id}"
+        try {
+            compose.setContent {
+                MeetSpaceTheme {
+                    CompositionLocalProvider(LocalRecordingPreviews provides current) {
+                        RecordingModeCover(record, Modifier.width(320.dp).height(180.dp))
+                    }
+                }
+            }
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag(cover).fetchSemanticsNodes().isNotEmpty() }
+            compose.runOnIdle { current = second }
+            compose.onNodeWithTag(cover).assertDoesNotExist()
+            compose.onNodeWithTag("recording-cover-placeholder-${record.id}").assertIsDisplayed()
+            finish.complete(Unit)
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag(cover).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag(cover).assertIsDisplayed()
+        } finally { first.close(); second.close() }
     }
 
     private class PreviewAccess(

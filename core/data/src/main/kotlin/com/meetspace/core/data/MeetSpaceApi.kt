@@ -7,13 +7,11 @@ import com.meetspace.core.model.User
 import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -23,7 +21,9 @@ import okhttp3.CookieJar
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import okhttp3.Response
 
 internal val wireJson = Json { ignoreUnknownKeys = true }
@@ -31,9 +31,11 @@ private const val MAX_SERVER_BIO_CHARACTERS = 1000
 internal class HttpFailure(val statusCode: Int) : Exception()
 internal class InvalidContract : Exception()
 
-internal data class GuestCredentials(val token: String, val user: User, val conferenceId: String)
+internal class GuestCredentials(val token: String, val user: User, val conferenceId: String)
 
-internal data class LoginCredentials(val token: String, val user: User)
+internal class LoginCredentials(val token: String, val user: User)
+
+internal data class CreatedAccount(val user: User, val emailVerificationRequired: Boolean)
 
 /** No redirects, credential logging or TLS overrides. The injectable client is internal for HTTPS tests. */
 internal class MeetSpaceApi(
@@ -71,7 +73,7 @@ internal class MeetSpaceApi(
             val url = ServerOrigin.url(origin, "/api/v1").newBuilder().apply { segments.forEach(::addPathSegment) }.build()
             if (!ServerOrigin.matches(origin, url)) throw InvalidContract()
             val request = Request.Builder().url(url).header("Authorization", "Bearer $token")
-                .header("Accept", "application/json").put(bytes.toRequestBody("application/octet-stream".toMediaType())).build()
+                .header("Accept", "application/json").put(bytes.toRequestBody("application/octet-stream".toMediaType()).singleAttempt()).build()
             client(CookieJar.NO_COOKIES).newBuilder().callTimeout(60, TimeUnit.SECONDS).build()
                 .newCall(request).awaitJsonBody()
         }
@@ -80,7 +82,7 @@ internal class MeetSpaceApi(
         withContext(Dispatchers.IO) {
             if (!url.isHttps || expectedBytes !in 1..MessagingApi.MAX_FILE_BYTES.toLong()) throw InvalidContract()
             val request = Request.Builder().url(url).apply { token?.let { header("Authorization", "Bearer $it") } }.build()
-            client(CookieJar.NO_COOKIES).newCall(request).awaitFile(expectedBytes)
+            client(CookieJar.NO_COOKIES).newCall(request).awaitBinaryBody(expectedBytes..expectedBytes)
         }
 
     private fun client(jar: CookieJar): OkHttpClient = baseClient.newBuilder()
@@ -100,12 +102,12 @@ internal class MeetSpaceApi(
     suspend fun login(origin: String, email: String, password: String, jar: SessionCookieJar): LoginCredentials =
         loginResponse(post(origin, "$AUTH_PATH/login", wireJson.encodeToString(LoginRequest(email, password)), null, jar))
 
-    suspend fun register(origin: String, displayName: String, email: String, password: String): User {
+    suspend fun register(origin: String, displayName: String, email: String, password: String): CreatedAccount {
         // Registration grants no session; existing credentials must never accompany this request.
         val response = decode<MeDto>(post(origin, "$AUTH_PATH/register",
             wireJson.encodeToString(RegisterRequest(email, password, displayName)), null, CookieJar.NO_COOKIES, expectedStatus = 201))
         if (response.status != "success") throw InvalidContract()
-        return response.user.asAccount()
+        return CreatedAccount(response.user.asAccount(), response.user.emailVerificationRequired)
     }
 
     suspend fun refresh(origin: String, jar: SessionCookieJar): LoginCredentials =
@@ -163,14 +165,15 @@ internal class MeetSpaceApi(
             if (!ServerOrigin.matches(origin, url)) throw InvalidContract()
             client(CookieJar.NO_COOKIES).newCall(Request.Builder().url(url)
                 .header("Authorization", "Bearer $token").header("Accept", "application/json")
-                .put(bytes.toRequestBody(mimeType.toMediaType())).build()).awaitJsonBody()
+                .put(bytes.toRequestBody(mimeType.toMediaType()).singleAttempt()).build()).awaitJsonBody()
         }
 
     internal suspend fun avatar(origin: String, segments: List<String>, token: String): ByteArray = withContext(Dispatchers.IO) {
         val url = ServerOrigin.url(origin, "/api/v1").newBuilder().apply { segments.forEach(::addPathSegment) }.build()
         if (!ServerOrigin.matches(origin, url)) throw InvalidContract()
         client(CookieJar.NO_COOKIES).newCall(Request.Builder().url(url)
-            .header("Authorization", "Bearer $token").header("Accept", "image/jpeg").build()).awaitAvatarBody()
+            .header("Authorization", "Bearer $token").header("Accept", "image/jpeg").build())
+            .awaitBinaryBody(1L..MAX_AVATAR_RESPONSE_BYTES, requireJpeg = true)
     }
 
     suspend fun deleteAccount(origin: String, token: String, jar: SessionCookieJar, password: String) {
@@ -194,11 +197,12 @@ internal class MeetSpaceApi(
             query.forEach { (key, value) -> addQueryParameter(key, value) }
         }.build()
         if (!ServerOrigin.matches(origin, url)) throw InvalidContract()
-        val body = payload?.toRequestBody("application/json; charset=utf-8".toMediaType())
+        val body = if (method == "GET") null else
+            (payload ?: "{}").toRequestBody("application/json; charset=utf-8".toMediaType()).singleAttempt()
         val request = Request.Builder().url(url).header("Accept", "application/json")
             .header("User-Agent", "MeetSpace-Android/0.3.0-beta")
             .header("Authorization", "Bearer $token")
-            .method(method, if (method == "GET") null else body ?: "{}".toRequestBody("application/json".toMediaType()))
+            .method(method, body)
             .build()
         client(jar).newCall(request).awaitJsonBody(
             when {
@@ -242,18 +246,25 @@ internal class MeetSpaceApi(
                 .header("Accept", "application/json")
                 .header("User-Agent", "MeetSpace-Android/0.3.0-beta")
             token?.let { request.header("Authorization", "Bearer $it") }
-            payload?.let { request.post(it.toRequestBody("application/json; charset=utf-8".toMediaType())) }
+            payload?.let { request.post(it.toRequestBody("application/json; charset=utf-8".toMediaType()).singleAttempt()) }
             client(jar).newCall(request.build()).awaitJsonBody(expectedStatus = expectedStatus)
         }
+}
 
-    private inline fun <reified T> decode(body: String): T = try {
-        wireJson.decodeFromString<T>(body)
-    } catch (_: SerializationException) {
-        throw InvalidContract()
-    } catch (_: IllegalArgumentException) {
-        throw InvalidContract()
-    }
+internal inline fun <reified T> decode(body: String): T = try {
+    wireJson.decodeFromString<T>(body)
+} catch (_: IllegalArgumentException) {
+    // Includes kotlinx.serialization.SerializationException.
+    throw InvalidContract()
+}
 
+// OkHttp may follow a 503 with Retry-After: 0 even when connection retries are disabled.
+// Only the repository can decide whether submitting a mutation again is safe.
+private fun RequestBody.singleAttempt(): RequestBody = object : RequestBody() {
+    override fun isOneShot() = true
+    override fun contentType() = this@singleAttempt.contentType()
+    override fun contentLength() = this@singleAttempt.contentLength()
+    override fun writeTo(sink: BufferedSink) = this@singleAttempt.writeTo(sink)
 }
 
 private const val MAX_RESPONSE_BYTES = 128L * 1024
@@ -261,70 +272,63 @@ private const val MAX_MEETING_RESPONSE_BYTES = 512L * 1024
 internal const val MAX_AVATAR_UPLOAD_BYTES = 2 * 1024 * 1024
 private const val MAX_AVATAR_RESPONSE_BYTES = 256L * 1024
 
-private suspend fun Call.awaitAvatarBody(): ByteArray = suspendCancellableCoroutine { continuation ->
-    continuation.invokeOnCancellation { cancel() }
-    enqueue(object : Callback {
-        override fun onFailure(call: Call, error: IOException) {
-            if (continuation.isActive) continuation.resumeWithException(error)
-        }
-        override fun onResponse(call: Call, response: Response) {
-            try {
-                val bytes = response.use {
-                    if (!it.isSuccessful) throw HttpFailure(it.code)
-                    val body = it.body ?: throw InvalidContract()
-                    if (body.contentType()?.let { type -> type.type == "image" && type.subtype == "jpeg" } != true ||
-                        body.contentLength() > MAX_AVATAR_RESPONSE_BYTES) throw InvalidContract()
-                    val source = body.source()
-                    source.request(MAX_AVATAR_RESPONSE_BYTES + 1)
-                    if (source.buffer.size !in 1..MAX_AVATAR_RESPONSE_BYTES) throw InvalidContract()
-                    source.buffer.readByteArray()
-                }
-                if (continuation.isActive) continuation.resume(bytes) else bytes.fill(0)
-            } catch (error: Exception) {
-                if (continuation.isActive) continuation.resumeWithException(error)
+/** Keep cancellation attached until the bounded reader has consumed and closed the response. */
+private suspend fun <T> Call.awaitBody(discard: (T) -> Unit = {}, read: (Response) -> T): T =
+    suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { cancel() }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (continuation.isActive) continuation.resumeWithException(e)
             }
-        }
-    })
-}
 
-private suspend fun Call.awaitJsonBody(maxResponseBytes: Long = MAX_RESPONSE_BYTES, expectedStatus: Int? = null): String = suspendCancellableCoroutine { continuation ->
-    continuation.invokeOnCancellation { cancel() }
-    enqueue(object : Callback {
-        override fun onFailure(call: Call, error: IOException) {
-            if (continuation.isActive) continuation.resumeWithException(error)
-        }
-        override fun onResponse(call: Call, response: Response) {
-            // Keep the cancellable continuation alive through the body read, not just headers.
-            try {
-                val text = response.use {
-                    if (!it.isSuccessful) throw HttpFailure(it.code)
-                    if (expectedStatus != null && it.code != expectedStatus) throw InvalidContract()
-                    if (it.code == 204) return@use "{}"
-                    val body = it.body ?: throw InvalidContract()
-                    if (body.contentType()?.subtype != "json") throw InvalidContract()
-                    val source = body.source()
-                    source.request(maxResponseBytes + 1)
-                    if (source.buffer.size > maxResponseBytes) throw InvalidContract()
-                    source.buffer.readUtf8()
+            override fun onResponse(call: Call, response: Response) {
+                val result = try {
+                    response.use {
+                        if (!it.isSuccessful) throw HttpFailure(it.code)
+                        read(it)
+                    }
+                } catch (failure: Exception) {
+                    if (continuation.isActive) continuation.resumeWithException(failure)
+                    return
                 }
-                continuation.resume(text)
-            } catch (error: Exception) {
-                if (continuation.isActive) continuation.resumeWithException(error)
+                continuation.resume(result) { _, undelivered, _ -> discard(undelivered) }
             }
-        }
-    })
-}
+        })
+    }
+
+private suspend fun Call.awaitBinaryBody(allowedBytes: LongRange, requireJpeg: Boolean = false): ByteArray =
+    awaitBody(discard = { it.fill(0) }) { response ->
+        val body = response.body ?: throw InvalidContract()
+        if (requireJpeg && body.contentType()?.let { it.type == "image" && it.subtype == "jpeg" } != true) throw InvalidContract()
+        if (body.contentLength() > allowedBytes.last) throw InvalidContract()
+        val source = body.source()
+        source.request(allowedBytes.last + 1)
+        if (source.buffer.size !in allowedBytes) throw InvalidContract()
+        source.buffer.readByteArray()
+    }
+
+private suspend fun Call.awaitJsonBody(maxResponseBytes: Long = MAX_RESPONSE_BYTES, expectedStatus: Int? = null): String =
+    awaitBody { response ->
+        if (expectedStatus != null && response.code != expectedStatus) throw InvalidContract()
+        if (response.code == 204) return@awaitBody "{}"
+        val body = response.body ?: throw InvalidContract()
+        if (body.contentType()?.subtype != "json") throw InvalidContract()
+        val source = body.source()
+        source.request(maxResponseBytes + 1)
+        if (source.buffer.size > maxResponseBytes) throw InvalidContract()
+        source.buffer.readUtf8()
+    }
 
 @Serializable
 private data class VersionDto(val version: String, val commit: String, val buildTime: String)
 @Serializable
-private data class LoginRequest(val email: String, val password: String)
+private class LoginRequest(val email: String, val password: String)
 @Serializable
-private data class RegisterRequest(val email: String, val password: String, val displayName: String)
+private class RegisterRequest(val email: String, val password: String, val displayName: String)
 @Serializable
 private data class ProfileRequest(val displayName: String? = null, val bio: String? = null)
 @Serializable
-private data class DeleteAccountRequest(val password: String)
+private class DeleteAccountRequest(val password: String)
 @Serializable
 private data class UserDto(
     val id: String,
@@ -335,6 +339,7 @@ private data class UserDto(
     val createdAt: String? = null,
     val avatarVersion: String? = null,
     val bio: String? = null,
+    val emailVerificationRequired: Boolean = false,
 ) {
     fun asAccount(): User = asUser(null)
     fun asGuest(conferenceId: String): User {
@@ -353,7 +358,7 @@ private data class UserDto(
     }
 }
 @Serializable
-private data class LoginDto(
+private class LoginDto(
     val status: String,
     val accessToken: String,
     val tokenType: String,
@@ -381,29 +386,3 @@ private data class CapabilitiesResponse(
 )
 @Serializable
 private data class StatusResponse(val status: String)
-
-/** The response stays cancellable while its bounded body is read. No body is persisted or logged. */
-private suspend fun Call.awaitFile(expectedBytes: Long): ByteArray = suspendCancellableCoroutine { continuation ->
-    continuation.invokeOnCancellation { cancel() }
-    enqueue(object : Callback {
-        override fun onFailure(call: Call, e: IOException) {
-            if (continuation.isActive) continuation.resumeWithException(e)
-        }
-        override fun onResponse(call: Call, response: Response) {
-            try {
-                val bytes = response.use {
-                    if (!it.isSuccessful) throw HttpFailure(it.code)
-                    val body = it.body ?: throw InvalidContract()
-                    if (body.contentLength() > expectedBytes) throw InvalidContract()
-                    val source = body.source()
-                    source.request(expectedBytes + 1)
-                    if (source.buffer.size != expectedBytes) throw InvalidContract()
-                    source.buffer.readByteArray()
-                }
-                if (continuation.isActive) continuation.resume(bytes) else bytes.fill(0)
-            } catch (failure: Exception) {
-                if (continuation.isActive) continuation.resumeWithException(failure)
-            }
-        }
-    })
-}

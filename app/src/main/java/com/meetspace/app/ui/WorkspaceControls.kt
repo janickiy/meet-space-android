@@ -19,6 +19,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.meetspace.core.designsystem.MeetSpaceTokens
 
 /** One field geometry for workspace search, with full-sized action targets. */
 @Composable
@@ -62,4 +63,11 @@ internal fun WorkspaceSearchField(
             }
         },
     )
+}
+
+@Composable
+internal fun WorkspaceCard(content: @Composable ColumnScope.() -> Unit) {
+    Card(shape = MeetSpaceTokens.CardShape, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+    }
 }

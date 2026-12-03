@@ -16,7 +16,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import com.meetspace.core.designsystem.MeetSpaceTokens
 
 enum class SpeakerPreference { DEFAULT, SPEAKER, HEADSET, BLUETOOTH }
 enum class MicrophonePreference { DEFAULT, DEVICE, HEADSET }
@@ -63,7 +62,7 @@ data class AppSettingsActions(
 fun AppSettings(state: AppSettingsUiState, actions: AppSettingsActions) {
     var privacy by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().testTag("app-settings"), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        SettingsCard {
+        WorkspaceCard {
             Text("Уведомления", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
             Text(if (state.notificationsAllowed) "Системные уведомления разрешены" else "Системные уведомления выключены", modifier = Modifier.testTag("settings-notification-permission"))
             Text(when {
@@ -75,7 +74,7 @@ fun AppSettings(state: AppSettingsUiState, actions: AppSettingsActions) {
                 Icon(Icons.Outlined.NotificationsNone, contentDescription = null); Spacer(Modifier.width(12.dp)); Text("Центр и настройки уведомлений")
             }
         }
-        SettingsCard {
+        WorkspaceCard {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(Icons.Outlined.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Text("Разрешения устройства", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
@@ -85,7 +84,7 @@ fun AppSettings(state: AppSettingsUiState, actions: AppSettingsActions) {
             Text("Камера и микрофон запрашиваются перед звонком. Показ экрана каждый раз требует отдельного разрешения Android. Для скачивания вы сами выбираете место сохранения.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             OutlinedButton(actions.openSystemSettings, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("settings-system-permissions")) { Text("Открыть настройки Android") }
         }
-        SettingsCard {
+        WorkspaceCard {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(Icons.Outlined.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Text("О MeetSpace", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
@@ -108,18 +107,13 @@ fun AppSettings(state: AppSettingsUiState, actions: AppSettingsActions) {
 }
 
 @Composable
-private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
-    Card(shape = MeetSpaceTokens.CardShape, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
-    }
-}
-
-@Composable
 internal fun PrivacyContents() {
             Text("Профиль, встречи, сообщения и материалы находятся на выбранном сервере команды. Правила хранения и удаления определяет его администратор.")
             Text("Приложение получает записи по временным ссылкам хранилища. Такие ссылки не публикуются и не копируются в буфер обмена.")
             Text("Камера, микрофон и показ экрана передают данные во время звонка. Участники могут видеть и слышать вас в соответствии с выбранными настройками звонка.")
-            Text("Сеанс входа защищён Android Keystore. Переписка и ссылки записей хранятся в памяти приложения; при выходе доступ к ним очищается. Скачанные вами файлы остаются в выбранном месте — удалить их можно через файловый менеджер.")
+            Text("Сеанс входа защищён Android Keystore. При выходе приложение очищает загруженную историю переписки и закрывает доступ к записям.")
+            Text("Неотправленные сообщения сохраняются на устройстве в зашифрованном виде. Они снова доступны при входе в тот же аккаунт на том же сервере.")
+            Text("Скачанные вами файлы остаются в выбранном месте. Удалить их можно через файловый менеджер.")
             Text("Текст сообщений не показывается в системных уведомлениях. Если включены фоновые push, токен устройства связывается с аккаунтом для доставки уведомлений.")
             Text("Для установки сервера SSH подключается к указанному вами адресу. Ключ сервера проверяется перед передачей учётных данных.")
 }

@@ -53,7 +53,7 @@ class AccountNotificationSettingsTest {
 
     @Test fun soundOnlyDraftIsSavedExplicitlyWithoutANetworkMutation() {
         var settings by mutableStateOf(initial); var requests = 0; var saves = 0
-        compose.setContent { Frame { AccountNotificationPanel(MessagingUiState(notificationPreferences = MessagingLoad(original)),
+        compose.setContent { Frame(Modifier.size(320.dp, 400.dp)) { AccountNotificationPanel(MessagingUiState(notificationPreferences = MessagingLoad(original)),
             MessagingActions(saveNotificationPreferences = { _, _ -> requests++ }), settings,
             AppSettingsActions(updateNotificationSound = { saves++; settings = settings.copy(notificationSoundEnabled = it) }), false) } }
         compose.onNodeWithTag("account-notification-save").performScrollTo().assertIsNotEnabled()
@@ -126,6 +126,25 @@ class AccountNotificationSettingsTest {
         compose.onNodeWithTag("account-notification-save").performScrollTo().assertIsNotEnabled()
     }
 
+    @Test fun switchHeightRoundsTheWholeRowAtFractionalDensity() {
+        val density = Density(1.4f)
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides density) {
+                MeetSpaceTheme {
+                    Column {
+                        NotificationSwitch("Email", true, true, "default") {}
+                        NotificationSwitch("Аудио", false, true, "audio", verticalPadding = 13.dp) {}
+                        NotificationSwitch("Видео", false, true, "video", verticalPadding = 0.dp) {}
+                    }
+                }
+            }
+        }
+        for ((tag, minimum) in listOf("default" to 64.dp, "audio" to 58.dp, "video" to 44.dp)) {
+            val height = compose.onNodeWithTag(tag).fetchSemanticsNode().size.height
+            assertEquals(tag, with(density) { minimum.roundToPx() }, height)
+        }
+    }
+
     @Test fun prototypeLayoutHasExactlyFiveSwitchesAndRemainsReadableOnPhonesTabletsAndLargeFonts() {
         var size by mutableStateOf(DpSize(390.dp, 844.dp)); var dark by mutableStateOf(false); var scale by mutableFloatStateOf(1f)
         compose.setContent { DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(size)) {
@@ -162,7 +181,7 @@ class AccountNotificationSettingsTest {
         }
     }
 
-    @Composable private fun Frame(content: @Composable () -> Unit) {
-        MeetSpaceTheme { Column(Modifier.fillMaxWidth().fillMaxHeight().verticalScroll(rememberScrollState()).padding(20.dp)) { content() } }
+    @Composable private fun Frame(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+        MeetSpaceTheme { Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) { content() } }
     }
 }

@@ -21,8 +21,8 @@ internal interface DirectCallMedia {
     val state: StateFlow<CallState>
     fun preview(call: DirectCall, name: String)
     fun connect(call: DirectCall, clientId: String, name: String, microphone: Boolean, camera: Boolean)
-    fun microphone(enabled: Boolean)
-    fun camera(enabled: Boolean)
+    fun microphone(enabled: Boolean, callId: String)
+    fun camera(enabled: Boolean, callId: String)
     fun stop(callId: String)
 }
 
@@ -32,8 +32,8 @@ internal class EngineDirectCallMedia(private val engine: CallEngine) : DirectCal
     override fun connect(call: DirectCall, clientId: String, name: String, microphone: Boolean, camera: Boolean) {
         engine.joinDirect(call.conferenceId ?: return, name, clientId, microphone, camera, call.id)
     }
-    override fun microphone(enabled: Boolean) = engine.microphone(enabled)
-    override fun camera(enabled: Boolean) = engine.camera(enabled)
+    override fun microphone(enabled: Boolean, callId: String) = engine.microphone(enabled, expectedDirectCallId = callId)
+    override fun camera(enabled: Boolean, callId: String) = engine.camera(enabled, expectedDirectCallId = callId)
     override fun stop(callId: String) = engine.leaveDirect(callId)
 }
 
@@ -58,6 +58,13 @@ data class DirectCallSession(
     val peer: ChatPeer? get() = call?.peer(selfId) ?: pendingPeer
     val canControl: Boolean get() = !ending && (incoming || ownsMedia) && call?.active == true
     val otherDevice: Boolean get() = call?.active == true && !incoming && !ownsMedia
+
+    internal fun personalMedia(media: CallState): CallState {
+        val current = call ?: return CallState()
+        if (!canControl || media.directCallId != current.id) return CallState()
+        if (current.status == "ringing" && media.phase != CallPhase.PREJOIN) return CallState()
+        return media
+    }
 }
 
 class DirectCallViewModel internal constructor(
@@ -80,6 +87,7 @@ class DirectCallViewModel internal constructor(
     private var commandToken = 0L
     private var heartbeat: Job? = null
     private var lastHeartbeat: Instant? = null
+    private var lastHeartbeatAttempt: Instant? = null
     private var attachedCall: String? = null
     private var previewCall: String? = null
     private data class Attempt(val peer: ChatPeer, val requestId: String)
@@ -97,7 +105,7 @@ class DirectCallViewModel internal constructor(
         }
         viewModelScope.launch {
             media.state.collect { value ->
-                if (attachedCall != null && value.phase == CallPhase.FAILED) {
+                if (attachedCall != null && value.directCallId == attachedCall && value.phase == CallPhase.FAILED) {
                     mutable.update { it.copy(error = value.error ?: "Не удалось подключить звук. Завершите звонок и повторите.") }
                 }
             }
@@ -106,7 +114,10 @@ class DirectCallViewModel internal constructor(
 
     fun foreground(value: Boolean) {
         foreground = value
-        if (value) { startPolling(); refresh() }
+        if (value) {
+            // A new polling job immediately fetches the latest call.
+            if (poll?.isActive == true) refresh() else startPolling()
+        }
         else {
             // Match Activity.onStop: a later acceptance must not restore paused devices.
             if (state.value.active) mutable.update { it.copy(microphoneWanted = false, cameraWanted = false) }
@@ -157,9 +168,11 @@ class DirectCallViewModel internal constructor(
         }
     }
 
-    fun accept(microphone: Boolean, camera: Boolean) {
-        val call = state.value.call ?: return
-        if (!state.value.incoming || state.value.busy) return
+    fun accept(microphone: Boolean, camera: Boolean, expectedCallId: String? = state.value.call?.id) {
+        val session = state.value
+        val call = session.call ?: return
+        if (!foreground || !session.visible || !session.incoming || session.busy || session.ending ||
+            expectedCallId != call.id || identity() != account) return
         if (media.state.value.visible && media.state.value.directCallId != call.id) {
             message("Сначала завершите текущую встречу."); return
         }
@@ -167,14 +180,14 @@ class DirectCallViewModel internal constructor(
         action(call, DirectCallAction.ACCEPT)
     }
 
-    fun decline() {
+    fun decline(expectedCallId: String? = state.value.call?.id) {
         val call = state.value.call ?: return
-        if (state.value.incoming) action(call, DirectCallAction.DECLINE, ending = true)
+        if (expectedCallId == call.id && state.value.incoming) action(call, DirectCallAction.DECLINE, ending = true)
     }
 
-    fun end() {
+    fun end(expectedCallId: String? = state.value.call?.id) {
         val call = state.value.call
-        if (state.value.busy) return
+        if (expectedCallId != call?.id || state.value.busy) return
         if (call == null) {
             if (attempt != null) { message("Проверьте результат вызова перед закрытием."); retryStart() }
             else dismiss()
@@ -182,7 +195,7 @@ class DirectCallViewModel internal constructor(
         }
         when {
             !call.active || state.value.otherDevice -> dismiss()
-            state.value.incoming -> decline()
+            state.value.incoming -> decline(call.id)
             call.status == "ringing" -> action(call, DirectCallAction.CANCEL, ending = true)
             else -> action(call, DirectCallAction.END, ending = true)
         }
@@ -192,7 +205,7 @@ class DirectCallViewModel internal constructor(
         if (state.value.busy || identity() == null) return
         if (ending) {
             stopMedia(); mutable.update { it.copy(ending = true) }
-            heartbeat?.cancel(); heartbeat = null
+            stopHeartbeat()
         }
         runCommand({ repository.directCallAction(call.id, action, clientId) }, expectedCallId = call.id, failed = { error ->
             mutable.update { it.copy(busy = false, error = error.message) }
@@ -201,15 +214,25 @@ class DirectCallViewModel internal constructor(
         }) { apply(it, fromCommand = true) }
     }
 
-    fun microphone(enabled: Boolean) {
-        if (!state.value.canControl) return
-        mutable.update { it.copy(microphoneWanted = enabled, error = null) }
-        ensurePreview(); media.microphone(enabled)
+    private fun deviceTarget(expectedCallId: String?): String? {
+        val session = state.value
+        val call = session.call ?: return null
+        if (!foreground || !session.visible || !session.canControl || expectedCallId != call.id || identity() != account) return null
+        ensurePreview()
+        val target = session.personalMedia(media.state.value)
+        val phase = if (call.status == "ringing") CallPhase.PREJOIN else CallPhase.CONNECTED
+        return call.id.takeIf { target.phase == phase }
     }
-    fun camera(enabled: Boolean) {
-        if (!state.value.canControl) return
+
+    fun microphone(enabled: Boolean, expectedCallId: String? = state.value.call?.id) {
+        val target = deviceTarget(expectedCallId) ?: return
+        mutable.update { it.copy(microphoneWanted = enabled, error = null) }
+        media.microphone(enabled, target)
+    }
+    fun camera(enabled: Boolean, expectedCallId: String? = state.value.call?.id) {
+        val target = deviceTarget(expectedCallId) ?: return
         mutable.update { it.copy(cameraWanted = enabled, error = null) }
-        ensurePreview(); media.camera(enabled)
+        media.camera(enabled, target)
     }
     fun minimize() { mutable.update { it.copy(minimized = true) } }
     fun resume() { mutable.update { it.copy(minimized = false) }; refresh() }
@@ -256,7 +279,7 @@ class DirectCallViewModel internal constructor(
         val previous = state.value.call
         if (previous?.id == call.id && previous.version > call.version) return
         if (previous?.id != call.id) {
-            heartbeat?.cancel(); heartbeat = null; lastHeartbeat = null
+            stopHeartbeat()
             if (!fromCommand) {
                 commandToken++; command?.cancel(); command = null
                 mutable.update { it.copy(busy = false) }
@@ -272,13 +295,14 @@ class DirectCallViewModel internal constructor(
             elapsedSeconds = duration(call), error = if (same && it.ending && call.active) it.error else null) }
         attempt = null
         if (!call.active) {
-            heartbeat?.cancel(); heartbeat = null; lastHeartbeat = null; stopMedia()
+            stopHeartbeat(); stopMedia()
             mutable.update { it.copy(ending = false) }
             return
         }
         startPolling()
         if (state.value.ending) return
         if (call.status == "accepted" && state.value.ownsMedia) {
+            if (expireLease()) return
             if (media.state.value.visible && media.state.value.directCallId != call.id) {
                 message("Звонок принят. Завершите текущую встречу для подключения."); return
             }
@@ -310,10 +334,7 @@ class DirectCallViewModel internal constructor(
                 state.value.call?.let { call ->
                     mutable.update { it.copy(elapsedSeconds = duration(call)) }
                     if (call.status == "accepted" && state.value.ownsMedia && !state.value.ending) {
-                        if (lastHeartbeat?.let { Duration.between(it, clock.instant()).seconds >= 35 } == true) {
-                            // Lost lease: release local devices before waiting for reconciliation.
-                            stopMedia(); mutable.update { it.copy(ending = true, error = "Связь с сервером потеряна. Проверяем завершение звонка…") }
-                        } else if (seconds % 10 == 0) beat()
+                        if (!expireLease() && seconds % 10 == 0) beat()
                     }
                 }
                 seconds++; delay(1_000)
@@ -321,11 +342,29 @@ class DirectCallViewModel internal constructor(
         }
     }
 
+    private fun stopHeartbeat() {
+        heartbeat?.cancel(); heartbeat = null
+        lastHeartbeat = null; lastHeartbeatAttempt = null
+    }
+
+    private fun expireLease(): Boolean {
+        val renewed = lastHeartbeat ?: return false
+        if (Duration.between(renewed, clock.instant()).seconds < 35) return false
+        // An active-call snapshot does not renew this device's media lease.
+        stopHeartbeat()
+        stopMedia()
+        mutable.update { it.copy(ending = true, error = "Связь с сервером потеряна. Проверяем завершение звонка…") }
+        return true
+    }
+
     private fun beat() {
         val call = state.value.call ?: return
         if (heartbeat?.isActive == true || state.value.ending || !state.value.ownsMedia || call.status != "accepted") return
         val now = clock.instant()
         if (lastHeartbeat != null && Duration.between(lastHeartbeat, now).seconds < 9) return
+        // Reconciliation after a failed renewal can immediately return the same accepted call.
+        if (lastHeartbeatAttempt?.let { Duration.between(it, now).seconds < 9 } == true) return
+        lastHeartbeatAttempt = now
         // Bound time without a successful renewal from the first accepted state as well.
         if (lastHeartbeat == null) lastHeartbeat = now
         val epoch = generation; val owner = identity()
@@ -368,7 +407,7 @@ class DirectCallViewModel internal constructor(
         "${p.id}|${p.origin}|${user.id}"
     }
     private fun selfId() = foundation.state.value.session?.user?.id.orEmpty()
-    private fun current(epoch: Long, owner: String?) = owner != null && epoch == generation && owner == identity()
+    private fun current(epoch: Long, owner: String?) = owner != null && owner == account && epoch == generation && owner == identity()
     private fun safe(error: Exception) = error as? AppFailure ?: AppFailure(FailureKind.NETWORK, "Не удалось связаться с сервером. Проверьте подключение.")
     private fun stopMedia() {
         val owned = attachedCall ?: previewCall
@@ -377,8 +416,8 @@ class DirectCallViewModel internal constructor(
     }
     private fun reset() {
         generation++; commandToken++; poll?.cancel(); poll = null; refreshJob?.cancel(); refreshJob = null
-        command?.cancel(); command = null; heartbeat?.cancel(); heartbeat = null
-        refreshAgain = false; attempt = null; lastHeartbeat = null; stopMedia()
+        command?.cancel(); command = null; stopHeartbeat()
+        refreshAgain = false; attempt = null; stopMedia()
     }
     override fun onCleared() { reset(); super.onCleared() }
     class Factory(private val foundation: FoundationRepository, private val repository: DirectCallsRepository, private val engine: CallEngine,

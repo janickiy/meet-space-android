@@ -366,6 +366,25 @@ class InstallerProtocolTest {
         failed("INVALID_RESPONSE") { parseInstallStatus(JsonObject(status + ("completedPhases" to JsonArray(emptyList()))),ticket) }
         failed("INVALID_RESPONSE") { parseInstallStatus(JsonObject(status + ("jobId" to JsonPrimitive("other"))),ticket) }
     }
+    @Test fun installerWorkLeavesCallerAndCleansBuffersOnCancellation() = runBlocking<Unit> {
+        val caller = Thread.currentThread()
+        val worker = CompletableDeferred<Thread>()
+        val credentials = SshCredentials.Password(ByteArray(4) { 1 })
+        val smtp = ByteArray(4) { 2 }
+        val admin = ByteArray(4) { 3 }
+        val operation = launch {
+            installerOperation(credentials, smtp, admin) {
+                worker.complete(Thread.currentThread())
+                awaitCancellation()
+            }
+        }
+        try {
+            assertNotSame(caller, withTimeout(5_000) { worker.await() })
+        } finally { operation.cancelAndJoin() }
+        assertTrue(operation.isCancelled)
+        for (bytes in listOf(credentials.password, smtp, admin)) assertArrayEquals(ByteArray(bytes.size), bytes)
+    }
+
     @Test fun ownTimeoutBecomesRecoveryFailure() = runTest {
         try { boundedInstallerRequest { delay(60_001) }; fail("Expected timeout") }
         catch (failure: SshFailure) { assertEquals(SshFailureKind.TIMEOUT,failure.kind) }

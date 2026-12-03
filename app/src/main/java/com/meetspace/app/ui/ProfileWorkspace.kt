@@ -9,8 +9,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -25,8 +23,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -34,6 +30,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -48,10 +45,12 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.meetspace.app.AvatarImage
 import com.meetspace.app.AvatarEditTarget
+import com.meetspace.app.ProtectCredentialScreen
 import com.meetspace.app.rememberAvatarPicker
-import com.meetspace.core.model.NotificationPreferences
 import com.meetspace.core.model.ProfileBioValidation
 import com.meetspace.core.model.RepositoryState
 import com.meetspace.core.model.ThemeMode
@@ -249,6 +248,7 @@ fun ProfileWorkspace(
     if (logout) AlertDialog(onDismissRequest = { logout = false }, title = { Text("Выйти из аккаунта?") }, text = { Text("Чтобы вернуться в пространство, потребуется войти снова.") },
         confirmButton = { TextButton({ logout = false; onLogout() }, enabled = !busy, modifier = Modifier.testTag("logout-confirm")) { Text("Выйти") } }, dismissButton = { TextButton({ logout = false }) { Text("Отмена") } })
     if (deleteAccountDialog) AlertDialog(onDismissRequest = { if (!busy) { deleteAccountDialog = false; deletePassword = "" } },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text("Удалить аккаунт MeetSpace?") },
         text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Удалить ${user?.email.orEmpty()} с сервера $host? Удаление нельзя отменить. Общие сообщения и записи других участников сохранятся. Введите пароль этого аккаунта.")
@@ -335,6 +335,7 @@ fun ProfileWorkspace(
 
 @Composable private fun AccountAddPanel(origin: String, wide: Boolean, busy: Boolean, registeredEmail: String?,
     submit: (String, String, String, String?, String) -> Unit, cancel: () -> Unit) {
+    ProtectCredentialScreen()
     var register by rememberSaveable { mutableStateOf(false) }
     var server by rememberSaveable { mutableStateOf(origin) }
     var name by rememberSaveable { mutableStateOf("") }
@@ -342,6 +343,7 @@ fun ProfileWorkspace(
     // Passwords deliberately never enter saved-instance state or preferences.
     var password by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
+    val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(registeredEmail) {
         if (registeredEmail != null) { email = registeredEmail; register = false; password = ""; confirmation = "" }
     }
@@ -375,7 +377,14 @@ fun ProfileWorkspace(
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Button({ submit(server, email, password, name.takeIf { register }, confirmation) },
+            Button({
+                val submittedPassword = password
+                val submittedConfirmation = confirmation
+                password = ""
+                confirmation = ""
+                keyboard?.hide()
+                submit(server, email, submittedPassword, name.takeIf { register }, submittedConfirmation)
+            },
                 enabled = !busy && server.isNotBlank() && email.isNotBlank() && password.isNotEmpty() && (!register || name.isNotBlank() && confirmation.isNotEmpty()),
                 shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).testTag("account-add-submit")) {
                 Text(if (busy) "Подключаемся…" else if (register) "Создать и добавить" else "Войти и добавить", fontSize = 13.2.sp)
@@ -479,6 +488,7 @@ fun ProfileWorkspace(
 ) {
     var focused by remember { mutableStateOf(false) }
     var reveal by remember { mutableStateOf(false) }
+    LaunchedEffect(value.isEmpty()) { if (value.isEmpty()) reveal = false }
     val visibleLines = if (multiline) 3 else 1
     val fieldTextStyle = MaterialTheme.typography.bodyMedium.copy(lineHeight = if (multiline) 21.sp else 20.sp)
     Column(verticalArrangement = Arrangement.spacedBy(if (multiline) 10.dp else 8.dp)) {
@@ -521,20 +531,6 @@ fun ProfileWorkspace(
             Icon(Icons.Outlined.Info, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-    }
-}
-@Composable internal fun AccountToggle(label: String, value: Boolean, change: (Boolean) -> Unit, hint: String? = null, enabled: Boolean = true, tag: String) {
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-        .toggleable(value = value, enabled = enabled, role = Role.Switch, onValueChange = change).testTag(tag)
-        .padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        Column(Modifier.weight(1f)) { Text(label, style = MaterialTheme.typography.bodyMedium); hint?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp)) } }
-        val track = (if (value) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant).copy(alpha = if (enabled) 1f else .45f)
-        Box(Modifier.size(48.dp)
-            .drawBehind {
-                val top = (size.height - 26.dp.toPx()) / 2f
-                drawRoundRect(track, Offset(2.dp.toPx(), top), Size(44.dp.toPx(), 26.dp.toPx()), CornerRadius(13.dp.toPx()))
-                drawCircle(Color.White.copy(alpha = if (enabled) 1f else .6f), 10.dp.toPx(), Offset((if (value) 33 else 15).dp.toPx(), size.height / 2))
-            })
     }
 }
 @Composable private fun AccountChoice(label: String, value: String, options: List<String>, change: (String) -> Unit, tag: String) {

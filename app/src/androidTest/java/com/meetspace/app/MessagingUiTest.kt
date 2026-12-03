@@ -199,6 +199,49 @@ class MessagingUiTest {
         compose.runOnIdle { assertEquals(1, more) }
     }
 
+    @Test fun compactLongHistoryFocusesTheExactResultAndOpensNewChatAtLatestMessage() {
+        val history = List(200) { index ->
+            peerMessage.copy(
+                id = "history-$index",
+                sequence = index.toLong(),
+                text = "Загруженное сообщение №$index.\n" + "Строка длинного сообщения.\n".repeat(12),
+                attachments = if (index == 110) listOf(file) else emptyList(),
+            )
+        }
+        // A compact error and a failed-load row precede pending and server messages.
+        val pending = List(2) { index ->
+            LocalOutgoingMessage("pending-$index", OutgoingMessageKind.CONVERSATION, group.id,
+                "Сообщение в очереди №$index", "self", "Вы", now.plusSeconds(index.toLong()), sending = false)
+        }
+        val originalDraft = "Черновик переписки"
+        val focused = history[110]
+        var state by mutableStateOf(ready.copy(
+            messages = MessagingLoad(history, error = "Не удалось обновить страницу"),
+            localMessages = pending, notice = "Показаны загруженные сообщения",
+            draft = originalDraft, focusedMessageId = focused.id, viewingContext = true,
+        ))
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(390.dp, 390.dp))) {
+                Screen(state, width = 390)
+            }
+        }
+        compose.onNodeWithTag("message-${focused.id}").assertIsDisplayed()
+        compose.onNodeWithTag("messages-latest").assertIsDisplayed()
+        val second = ChatConversation("direct", "direct", peer)
+        val nextHistory = history.takeLast(120).map {
+            it.copy(id = "next-${it.id}", conversationId = second.id, text = "История второго чата №${it.sequence}")
+        }
+        compose.runOnIdle {
+            state = ready.copy(selectedId = second.id, detail = MessagingLoad(second), messages = MessagingLoad(nextHistory))
+        }
+        compose.onNodeWithTag("message-${nextHistory.last().id}").assertIsDisplayed()
+        compose.runOnIdle {
+            state = state.copy(selectedId = group.id, detail = MessagingLoad(group),
+                messages = MessagingLoad(history), draft = originalDraft)
+        }
+        compose.onNodeWithTag("message-draft").assertTextContains(originalDraft)
+    }
+
     @Test fun failedHistoryPreservesCachedMessagesAndNeverClaimsSuccessfulEmptyState() {
         compose.setContent { Screen(ready.copy(messages = MessagingLoad(listOf(ownMessage), error = "Нет подключения. Загруженные сообщения сохранены в памяти.")), width = 360) }
         compose.onNodeWithTag("message-${ownMessage.id}").assertExists()

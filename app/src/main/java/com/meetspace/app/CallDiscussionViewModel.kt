@@ -41,6 +41,7 @@ class CallDiscussionViewModel(
     private var poll: Job? = null
     private var messages = emptyList<MeetingChatMessage>()
     private var cursor: String? = null
+    private val messageCursors = PageCursorHistory()
     private var browsingOlder = false
     private var readThrough: String? = null
     private var startedAt: Instant? = null
@@ -68,9 +69,9 @@ class CallDiscussionViewModel(
     val actions get() = CallPanelActions(
         open = ::open, room = MeetingRoomActions(refresh = ::loadParticipants, admit = ::admit, moderate = ::moderate, searchUsers = ::searchInviteUsers, invite = ::invite),
         chatDraft = { draft(CallPanel.CHAT, it) }, sendChat = { send(CallPanel.CHAT) },
-        retryChat = { retry(CallPanel.CHAT) }, moreChat = { loadMessages(older = true) },
+        retryChat = ::retry, moreChat = { loadMessages(older = true) },
         commentDraft = { draft(CallPanel.COMMENTS, it) }, sendComment = { send(CallPanel.COMMENTS) },
-        retryComments = { retry(CallPanel.COMMENTS) }, moreComments = { loadMessages(older = true) },
+        retryComments = ::retry, moreComments = { loadMessages(older = true) },
         latestChat = ::latest, latestComments = ::latest,
         removeChatAttachment = ::removeAttachment, retryMessage = ::retryMessage, discardMessage = ::discardMessage,
     )
@@ -89,7 +90,7 @@ class CallDiscussionViewModel(
         call = value
         updateAvailability()
         if (!connected()) { stopRequests(); return }
-        if (changed || becameConnected || !wasConnected) { loadOutgoing(); refresh(); startPolling() }
+        if (changed || becameConnected || !wasConnected) resumeDiscussion()
         else {
             if (revision) loadMessages()
             if (recordingRevision) loadRecording()
@@ -100,7 +101,7 @@ class CallDiscussionViewModel(
         if (foreground == value) return
         foreground = value
         updateAvailability()
-        if (connected()) { refresh(); startPolling() } else stopRequests()
+        if (connected()) resumeDiscussion() else stopRequests()
     }
 
     private fun open(value: CallPanel?) {
@@ -122,11 +123,17 @@ class CallDiscussionViewModel(
         editPanel(target) { it.copy(draft = bounded, error = null) }
     }
 
-    private fun retry(target: CallPanel) {
-        val failed = outgoing.values.firstOrNull { it.targetId == call.conferenceId && it.failed }
-        if (failed != null) retryMessage(failed.clientRequestId)
-        else if (upload?.bytes != null) startUpload(checkNotNull(upload), null)
-        else { access = true; updateAvailability(); loadMessages(); loadRecording(); startPolling() }
+    private fun retry() {
+        val pendingUpload = upload
+        if (pendingUpload?.bytes != null) {
+            startUpload(pendingUpload, null)
+            return
+        }
+        access = true
+        updateAvailability()
+        loadMessages()
+        loadRecording()
+        startPolling()
     }
 
     private fun send(target: CallPanel) {
@@ -171,12 +178,12 @@ class CallDiscussionViewModel(
             cancel("messages"); messages = merge(messages, listOf(message)); browsingOlder = false
             removeOutgoing(scope, row); publishMessages(); markRead()
         }, {
-            outgoing[row.clientRequestId]?.let { outgoing[row.clientRequestId] = it.copy(failed = true, sending = false) }
+            outgoing.markSendFailed(row.clientRequestId)
             editBoth { it.copy(error = null) }; publishMessages()
         })
         job?.invokeOnCompletion {
             if (!acknowledged && identity == scope && account() == scope) {
-                outgoing[row.clientRequestId]?.let { outgoing[row.clientRequestId] = it.copy(failed = true, sending = false) }
+                outgoing.markSendFailed(row.clientRequestId)
                 publishMessages()
             }
         }
@@ -199,11 +206,19 @@ class CallDiscussionViewModel(
     }
     private fun reconcileOutgoing(items: List<MeetingChatMessage>) {
         val scope = identity ?: return
-        outgoing.values.filter { row -> row.targetId == call.conferenceId && items.any { it.senderId == selfId() && it.clientRequestId == row.clientRequestId } }
-            .toList().forEach { row -> cancel("outgoing-${row.clientRequestId}"); removeOutgoing(scope, row) }
+        val self = selfId()
+        outgoing.values.confirmedBy(call.conferenceId, items) { if (it.senderId == self) it.clientRequestId else null }
+            .forEach { row -> cancel("outgoing-${row.clientRequestId}"); removeOutgoing(scope, row) }
     }
 
-    private fun refresh() { loadMessages(); loadMeeting(); loadRecording(); loadParticipants() }
+    private fun resumeDiscussion() {
+        loadOutgoing()
+        loadMessages()
+        loadMeeting()
+        loadRecording()
+        loadParticipants()
+        startPolling()
+    }
 
     private fun loadMessages(older: Boolean = false) {
         if (!connected() || !access || jobs["messages"]?.isActive == true) return
@@ -211,7 +226,8 @@ class CallDiscussionViewModel(
         if (older && before == null) return
         editBoth { it.copy(loading = messages.isEmpty() || older) }
         request("messages", { repository.meetingMessages(call.conferenceId, before) }, { page ->
-            if (before != null && page.nextCursor == before) throw AppFailure(FailureKind.INVALID_RESPONSE, "Сервер повторил страницу сообщений. Обновите историю.")
+            // Live refreshes do not advance the older window.
+            if (older || !browsingOlder) messageCursors.accept(before, page.nextCursor)
             if (older) {
                 messages = merge(messages, page.items, keepOldest = true)
                 cursor = page.nextCursor; browsingOlder = true
@@ -475,7 +491,7 @@ class CallDiscussionViewModel(
     private fun denied(error: AppFailure): Boolean {
         if (error.kind !in setOf(FailureKind.FORBIDDEN, FailureKind.NOT_FOUND, FailureKind.SESSION_EXPIRED)) return false
         stopRequests()
-        access = false; messages = emptyList(); cursor = null
+        access = false; messages = emptyList(); cursor = null; messageCursors.clear()
         upload?.bytes?.fill(0); upload = null; attached.clear()
         editBoth { CallTextPanelState(error = error.message) }
         mutable.value = state.value.copy(commentCount = null)
@@ -527,7 +543,7 @@ class CallDiscussionViewModel(
         updateRecording()
     }
     fun clear() {
-        stopRequests(); call = CallState(); panel = null; messages = emptyList(); cursor = null
+        stopRequests(); call = CallState(); panel = null; messages = emptyList(); cursor = null; messageCursors.clear()
         outgoing.clear(); persisting.clear(); readThrough = null; startedAt = null; browsingOlder = false; access = true; activeMeeting = true
         upload?.bytes?.fill(0); upload = null; attached.clear(); downloading = null
         currentRecording = null; recordingKnown = false; recordingBusy = false; recordingError = null; meetingOwner = null

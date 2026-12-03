@@ -4,6 +4,7 @@ import android.net.TrafficStats
 import android.os.Build
 import android.os.Debug
 import android.os.Process
+import android.os.StrictMode
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
@@ -11,6 +12,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentLinkedQueue
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -37,6 +39,26 @@ class AuditOfflineLifecycleTest {
             val assertions = Class.forName("leakcanary.LeakAssertions")
             assertions.getMethod("assertNoLeaks", String::class.java)
                 .invoke(assertions.getField("INSTANCE").get(null), "offline-activity-audit")
+        }
+    }
+
+    /** Separate from the memory baseline. Restore the process policy even on failure. */
+    @Test fun strictModeActivityResources() {
+        requireEnvironment()
+        assumeTrue("VM violation listener requires API 28+", Build.VERSION.SDK_INT >= 28)
+        val previous = StrictMode.getVmPolicy()
+        val violations = ConcurrentLinkedQueue<String>()
+        try {
+            StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder(previous)
+                .detectLeakedClosableObjects().detectLeakedRegistrationObjects().detectLeakedSqlLiteObjects()
+                .penaltyListener({ it.run() }) { violations.add(it.javaClass.simpleName) }
+                .build())
+            val measurement = Measurement("strict")
+            measurement.run(1, 3) { measurement.activityCycle() }
+            measurement.assertCollected("Activity owners after StrictMode cycles")
+            assertEquals("VM resource violations: ${violations.distinct()}", 0, violations.size)
+        } finally {
+            StrictMode.setVmPolicy(previous)
         }
     }
 

@@ -270,6 +270,26 @@ class SshWizardViewModelTest {
         assertEquals(1, repository.preflightCalls)
     }
 
+    @Test fun lateCancelledInspectionCannotEraseAccessFromSuccessfulReplacement() = runTest(dispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        val repo = FakeSshRepository().apply { delayedInspection = gate; blocked = false }
+        val model = SshWizardViewModel(repo)
+        probe(model)
+        model.cancelOperation()
+        repo.delayedInspection = null
+        repo.identity = trustedIdentity
+        probe(model)
+        model.preflightPassword("test-only")
+        runCurrent()
+        assertTrue(model.state.value.accessAvailable)
+        gate.complete(Unit)
+        runCurrent()
+        assertTrue(model.state.value.accessAvailable)
+        val access = requireNotNull(model.takeInstallationAccess())
+        access.destroy()
+        model.reset()
+    }
+
     @Test fun genericFailureDoesNotExposeRawException() = runTest(dispatcher) {
         val repository = FakeSshRepository().apply { inspectFailure = IllegalStateException("secret raw remote output") }
         val model = SshWizardViewModel(repository)
@@ -375,8 +395,14 @@ class SshWizardViewModelTest {
         var ignorePreflightCancellation = false
         var preflightGate: CompletableDeferred<Unit>? = null
         var inspectAfterAuthGate: CompletableDeferred<Unit>? = null
+        var delayedInspection: CompletableDeferred<Unit>? = null
         override suspend fun inspectHost(endpoint: SshEndpoint): SshHostIdentity {
             inspectCalls++
+            delayedInspection?.let { gate ->
+                val snapshot = identity.copy(endpoint = endpoint)
+                withContext(NonCancellable) { gate.await() }
+                return snapshot
+            }
             if (preflightCalls > 0) inspectAfterAuthGate?.await()
             inspectFailure?.let { throw it }
             return identity.copy(endpoint = endpoint)

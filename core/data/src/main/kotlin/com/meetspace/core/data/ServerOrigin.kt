@@ -28,7 +28,9 @@ object ServerOrigin {
     }
 
     internal fun url(origin: String, path: String): HttpUrl =
-        (origin + path).toHttpUrlOrNull() ?: invalid()
+        (origin + path).toHttpUrlOrNull()?.takeIf {
+            it.isHttps && it.username.isEmpty() && it.password.isEmpty() && matches(origin, it)
+        } ?: invalid()
 
     internal fun matches(origin: String, url: HttpUrl): Boolean =
         normalizeUrlOrigin(url) == origin

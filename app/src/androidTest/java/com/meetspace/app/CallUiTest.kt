@@ -13,6 +13,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.exclude
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
@@ -208,7 +211,7 @@ class CallUiTest {
         var participants by mutableStateOf(listOf(self))
         var viewport by mutableStateOf(DpSize(1194.dp, 834.dp))
         compose.setContent {
-            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(viewport)) {
+            CallTestViewport(viewport) {
                 MeetSpaceTheme {
                     CallScreen(CallState(CallPhase.CONNECTED, title = "Встреча", participantId = self.id,
                         microphone = true, camera = true, participants = participants),
@@ -480,7 +483,7 @@ class CallUiTest {
     @Test fun shortSharedStageKeepsContentAndScrollableParticipantsUsable() {
         var leaves = 0
         compose.setContent {
-            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(844.dp, 390.dp))) {
+            CallTestViewport(DpSize(844.dp, 390.dp)) {
                 val density = LocalDensity.current
                 CompositionLocalProvider(LocalDensity provides Density(density.density, 1f)) {
                     MeetSpaceTheme {
@@ -596,6 +599,13 @@ class CallUiTest {
         compose.onNodeWithTag("call-chat-draft").assertTextContains("Новая реплика")
     }
 
+    private fun clickChatSend() {
+        val send = compose.onNodeWithTag("call-chat-send").assertIsEnabled()
+        // Only the compact composer is scrollable. The tablet composer is fixed.
+        if (hasAnyAncestor(hasScrollAction()).matches(send.fetchSemanticsNode())) send.performScrollTo()
+        send.assertIsDisplayed().performClick()
+    }
+
     @Test fun meetingChatRespectsPermissionAndExposesActualRetryAndPagingActions() {
         var panel by mutableStateOf(CallTextPanelState(
             entries = listOf(CallTextEntry("actual-comment", "Автор сервера", "Замечание к сценарию", "10:11", dateLabel = "12 октября")),
@@ -605,22 +615,33 @@ class CallUiTest {
             details = CallUiDetails(chat = panel), panelActions = CallPanelActions(
                 chatDraft = { panel = panel.copy(draft = it) }, sendChat = { submits++ }, retryChat = { retry++ }, moreChat = { more++ })) } }
         compose.onNodeWithTag("call-chat").performClick()
+        val feed = compose.onNodeWithTag("call-chat-scroll")
+        feed.performScrollToKey("entry-actual-comment")
         compose.onNodeWithText("Замечание к сценарию").assertExists()
         compose.onNodeWithTag("call-chat-send").assertIsNotEnabled()
         compose.onNodeWithTag("call-chat-draft").assertIsNotEnabled()
-        compose.onNodeWithTag("call-chat-retry").performClick()
+        feed.performScrollToKey("error")
+        compose.onNodeWithTag("call-chat-retry").performScrollTo().performClick()
+        feed.performScrollToKey("more")
         compose.onNodeWithTag("call-chat-more").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(1, retry); assertEquals(1, more); assertEquals(0, submits); panel = panel.copy(canSend = true, hasMore = false, error = null) }
-        compose.onNodeWithTag("call-chat-send").assertIsEnabled().performClick()
+        clickChatSend()
         compose.runOnIdle { assertEquals(1, submits); panel = panel.copy(canSend = false, unavailableReason = "Доступ к обсуждению закрыт") }
         compose.onNodeWithTag("call-chat-send").assertIsNotEnabled()
-        revealPanelItem("chat", "call-chat-unavailable")
+        feed.performScrollToKey("unavailable")
         compose.onNodeWithText("Доступ к обсуждению закрыт").assertExists()
     }
 
     @Test fun recordingAndElapsedIndicatorsOnlyClaimActualMetadata() {
         var details by mutableStateOf(CallUiDetails())
-        compose.setContent { MeetSpaceTheme { CallScreen(CallState(CallPhase.CONNECTED, title = "Встреча"), details = details) } }
+        var size by mutableStateOf(DpSize(1194.dp, 834.dp))
+        compose.setContent {
+            key(size) {
+                CallTestViewport(size) {
+                    MeetSpaceTheme { CallScreen(CallState(CallPhase.CONNECTED, title = "Встреча"), details = details) }
+                }
+            }
+        }
         compose.onNodeWithTag("call-recording-control").assertIsDisplayed().assertHasClickAction()
         compose.onNodeWithTag("call-recording-status", useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithText("Идёт запись").assertDoesNotExist()
@@ -629,6 +650,10 @@ class CallUiTest {
         compose.runOnIdle { details = details.copy(recordingState = CallRecordingUiState(status = CallRecordingStatus.RECORDING), elapsedSeconds = 768) }
         compose.onNodeWithTag("call-recording-status", useUnmergedTree = true).assertTextEquals("Идёт запись")
         compose.onNodeWithTag("call-elapsed").assertTextEquals("00:12:48")
+        compose.runOnIdle { size = DpSize(390.dp, 844.dp) }
+        compose.onNodeWithTag("call-recording-control").assertContentDescriptionEquals("Управление записью: Идёт запись")
+        compose.onNodeWithTag("call-recording-status", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("call-elapsed").assertDoesNotExist()
         compose.runOnIdle { details = CallUiDetails() }
         compose.onNodeWithTag("call-recording-status", useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithTag("call-elapsed").assertDoesNotExist()
@@ -792,7 +817,7 @@ class CallUiTest {
         compose.onNodeWithTag("call-chat-attach").assertIsNotEnabled()
         compose.runOnIdle { panel = panel.copy(pendingFiles = listOf(readyFile)) }
         // An attachment-only message is valid once its upload is confirmed.
-        compose.onNodeWithTag("call-chat-send").assertIsEnabled().performClick()
+        clickChatSend()
         compose.onNodeWithTag("call-chat-send").assertIsNotEnabled()
         compose.onNodeWithTag("call-chat-attach").assertIsNotEnabled()
         compose.onNodeWithTag("call-chat-remove-upload-id").assertIsNotEnabled()
@@ -811,7 +836,7 @@ class CallUiTest {
         var panel by mutableStateOf(CallTextPanelState(entries = listOf(incoming, outgoing, fileEntry), participantCount = 5))
         val downloads = mutableListOf<Pair<String, String>>()
         compose.setContent {
-            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(1194.dp, 834.dp))) {
+            CallTestViewport(DpSize(1194.dp, 834.dp)) {
                 MeetSpaceTheme { CallScreen(CallState(CallPhase.CONNECTED, title = "Встреча"), details = CallUiDetails(chat = panel),
                     panelActions = CallPanelActions(downloadChatAttachment = { entryId, fileId ->
                         downloads += entryId to fileId
@@ -934,4 +959,16 @@ class CallUiTest {
         compose.onNodeWithTag(clickTag).assertIsDisplayed()
     }
 
+}
+
+/** Limit host system bars in simulated dp without recreating the composition on rotation. */
+@OptIn(ExperimentalTestApi::class)
+@Composable
+internal fun CallTestViewport(size: DpSize, content: @Composable () -> Unit) {
+    DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(size)) {
+        val bars = WindowInsets(top = 32.dp, bottom = 24.dp)
+        Box(Modifier.fillMaxSize().consumeWindowInsets(WindowInsets.safeDrawing.exclude(bars))) {
+            content()
+        }
+    }
 }

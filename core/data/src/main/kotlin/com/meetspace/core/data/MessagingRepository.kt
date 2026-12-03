@@ -63,4 +63,4 @@ interface UserEvents {
     val events: ReceiveChannel<UserEvent>
     fun close()
 }
-class UserEventsDisconnected(val retryable: Boolean) : Exception("Поток обновлений недоступен.")
+class UserEventsDisconnected(val retryable: Boolean, val rateLimited: Boolean = false) : Exception("Поток обновлений недоступен.")

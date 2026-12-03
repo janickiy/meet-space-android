@@ -101,6 +101,25 @@ class CallDiscussionViewModelTest {
         assertTrue(restored.state.value.chat.entries.isEmpty())
     }
 
+    @Test fun foregroundRestoresPendingMessagesWhenTheCallWasBoundBeforeStart() = discussionTest {
+        val store = MemoryOutgoingMessageStore()
+        val chat = Chat().apply { send = { _, _ -> throw network() } }
+        val original = model(chat, outgoing = store)
+        connect(original); runCurrent()
+        original.actions.commentDraft("Сохранённый комментарий")
+        original.actions.sendComment(); runCurrent()
+        val id = original.state.value.comments.entries.single().localRequestId
+        original.clear()
+
+        val resumed = model(chat, outgoing = store)
+        resumed.bind(liveCall()); runCurrent()
+        assertTrue(resumed.state.value.comments.entries.isEmpty())
+        resumed.foreground(true); runCurrent()
+        assertEquals(id, resumed.state.value.comments.entries.single().localRequestId)
+        assertTrue(resumed.state.value.comments.entries.single().deliveryFailed)
+        assertEquals(1, chat.sent.size)
+    }
+
     @Test fun authoritativeRefreshAcknowledgesAnUncertainSendWithoutAnotherPost() = discussionTest {
         val chat = Chat().apply { send = { _, _ -> throw network() } }
         val model = model(chat)
@@ -265,6 +284,20 @@ class CallDiscussionViewModelTest {
         assertEquals(model.state.value.chat.entries, model.state.value.comments.entries)
     }
 
+    @Test fun liveUpdatesDoNotResetOlderCursorCycleDetection() = discussionTest {
+        val chat = Chat().apply { list = { room, before ->
+            MeetingChatPage(listOf(message(before ?: "latest", room)), if (before == "a") "b" else "a")
+        } }
+        val model = model(chat)
+        connect(model); runCurrent()
+        model.actions.moreComments(); runCurrent()
+        val older = model.state.value.chat.entries
+        advanceTimeBy(6_000); runCurrent()
+        model.actions.moreComments(); runCurrent()
+        assertNotNull(model.state.value.comments.error)
+        assertEquals(older, model.state.value.chat.entries)
+    }
+
     @Test fun repeatedOlderCursorFailsWithoutReplacingTheVisibleHistory() = discussionTest {
         val chat = Chat().apply { list = { room, before ->
             if (before == null) MeetingChatPage(listOf(message("latest", room)), "same")
@@ -379,6 +412,27 @@ class CallDiscussionViewModelTest {
         foundation.state.value = foundation.state.value.copy(session = null); runCurrent()
         assertTrue(source.all { it == 0.toByte() })
         assertTrue(model.state.value.chat.pendingFiles.isEmpty())
+    }
+
+    @Test fun uploadRetryDoesNotResendAnUnrelatedFailedComment() = discussionTest {
+        val chat = Chat().apply { send = { _, _ -> throw network() }; uploadFailure = network() }
+        val model = model(chat)
+        connect(model); runCurrent()
+        model.actions.commentDraft("Комментарий не отправился")
+        model.actions.sendComment(); runCurrent()
+        val requestId = model.state.value.comments.entries.single().localRequestId
+        model.upload("notes.txt", "text/plain") { byteArrayOf(1) }; runCurrent()
+        val attachmentRequestId = chat.uploadIds.single()
+
+        chat.uploadFailure = null
+        model.actions.retryChat(); runCurrent()
+
+        assertEquals(listOf(attachmentRequestId, attachmentRequestId), chat.uploadIds)
+        assertEquals("file-ready", model.state.value.chat.pendingFiles.single().id)
+        assertEquals(1, chat.sent.size)
+        val failed = model.state.value.comments.entries.single()
+        assertTrue(failed.deliveryFailed)
+        assertEquals(requestId, failed.localRequestId)
     }
 
     @Test fun recordingStartsOnlyExplicitlyAndBusyBlocksAnotherStart() = discussionTest {

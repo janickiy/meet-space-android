@@ -95,6 +95,36 @@ class DirectCallViewModelTest {
         assertEquals("ended", model.state.value.call?.status)
         assertEquals(CallPhase.IDLE, media.state.value.phase)
     }
+    @Test fun firstForegroundRefreshDoesNotQueueASecondReadWhilePollingIsWaiting() = runModelTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val reply = CompletableDeferred<DirectCall?>()
+        val repository = FakeCalls().apply { readActive = { reply.await() } }
+        val model = model(repository)
+
+        model.foreground(true)
+        assertEquals(1, repository.activeReads)
+        reply.complete(null)
+        runCurrent()
+
+        assertEquals(1, repository.activeReads)
+        model.foreground(false)
+    }
+    @Test fun directCallOnlyDisplaysMediaErrorsFromItsOwnSession() = runModelTest {
+        val repository = FakeCalls()
+        val media = FakeMedia()
+        val model = model(repository, media = media)
+        repository.active = call(model.state.value.clientId, "accepted", version = 2)
+        model.foreground(true); runCurrent()
+        assertEquals(1, media.connections)
+
+        media.state.value = CallState(phase = CallPhase.FAILED, conferenceId = "other", error = "Other conference failed")
+        runCurrent()
+        assertNull(model.state.value.error)
+
+        media.state.value = CallState(phase = CallPhase.FAILED, directCallId = "call", error = "This call failed")
+        runCurrent()
+        assertEquals("This call failed", model.state.value.error)
+    }
     @Test fun lateCreateFromOldAccountCannotOpenCallOrPublishMedia() = runModelTest {
         val repo = FakeCalls(); val foundation = FakeFoundation(); val media = FakeMedia(); val model = model(repo, foundation, media)
         val gate = CompletableDeferred<DirectCall>(); val client = model.state.value.clientId
@@ -134,6 +164,145 @@ class DirectCallViewModelTest {
         model.foreground(true); runCurrent(); model.accept(true, false); runCurrent()
         assertTrue(repo.actions.isEmpty())
         assertEquals("meeting", media.state.value.conferenceId)
+    }
+    @Test fun personalHostOnlySeesMediaAndRoutesFromItsCurrentSession() {
+        val meeting = CallState(phase = CallPhase.CONNECTED, conferenceId = "meeting",
+            routes = listOf(AudioRoute(1, "Динамик", false)))
+        val pending = DirectCallSession(pendingPeer = peer, selfId = "self", clientId = "device")
+        assertEquals(CallState(), pending.personalMedia(meeting))
+        val accepted = pending.copy(call = call("device", "accepted"), pendingPeer = null)
+        val own = meeting.copy(conferenceId = "conference", directCallId = "call")
+        assertEquals(own, accepted.personalMedia(own))
+        assertEquals(CallState(), accepted.personalMedia(meeting))
+        assertEquals(CallState(), accepted.personalMedia(own.copy(directCallId = "previous")))
+        assertEquals(CallState(), accepted.copy(clientId = "other").personalMedia(own))
+        assertEquals(CallState(), accepted.copy(ending = true).personalMedia(own))
+        val incoming = pending.copy(call = call("caller", incoming = true), pendingPeer = null)
+        val preview = CallState(phase = CallPhase.PREJOIN, directCallId = "call")
+        assertEquals(preview, incoming.personalMedia(preview))
+        assertEquals(CallState(), incoming.personalMedia(own))
+    }
+    @Test fun incomingControlsCannotToggleDevicesOfAnActiveMeeting() = runModelTest {
+        val repo = FakeCalls()
+        val media = FakeMedia()
+        media.state.value = CallState(phase = CallPhase.CONNECTED, conferenceId = "meeting")
+        val model = model(repo, media = media)
+        repo.active = call("incoming", incoming = true)
+        model.foreground(true); runCurrent()
+        assertTrue(model.state.value.incoming)
+
+        model.microphone(false); model.camera(true)
+        assertTrue(media.microphones.isEmpty())
+        assertTrue(media.cameras.isEmpty())
+        assertFalse(model.state.value.cameraWanted)
+
+        media.state.value = CallState()
+        model.refresh(); runCurrent()
+        assertEquals("call", media.state.value.directCallId)
+        model.microphone(false); model.camera(true)
+        assertEquals(listOf(false), media.microphones)
+        assertEquals(listOf(true), media.cameras)
+    }
+    @Test fun lateDeviceActionsAfterPauseCannotReactivateCaptureOnAcceptance() = runModelTest {
+        val repo = FakeCalls(); val media = FakeMedia(); val model = model(repo, media = media)
+        val client = model.state.value.clientId
+        repo.active = call(client)
+        model.foreground(true); runCurrent()
+        model.foreground(false)
+        model.microphone(true); model.camera(true)
+        repo.active = call(client, "accepted", version = 2)
+        model.foreground(true); runCurrent()
+        assertEquals(false to false, media.devices)
+        assertTrue(media.microphones.isEmpty())
+        assertTrue(media.cameras.isEmpty())
+    }
+    @Test fun commandsFromPreviousCardCannotChangeTheNextCall() = runModelTest {
+        val repo = FakeCalls(); val media = FakeMedia(); val model = model(repo, media = media)
+        repo.active = call(model.state.value.clientId, "accepted", version = 2)
+        model.foreground(true); runCurrent()
+        repo.active = call("caller", incoming = true).copy(id = "next")
+        model.refresh(); runCurrent()
+        model.microphone(false, "call"); model.camera(true, "call")
+        assertTrue(media.microphones.isEmpty())
+        assertTrue(media.cameras.isEmpty())
+        model.microphone(false, "next"); model.camera(true, "next")
+        assertEquals(listOf(false), media.microphones)
+        assertEquals(listOf(true), media.cameras)
+    }
+    @Test fun lateAcceptanceWhilePausedCannotRestoreCameraAndMicrophone() = runModelTest {
+        val repo = FakeCalls(); val media = FakeMedia(); val model = model(repo, media = media)
+        repo.active = call("incoming", incoming = true)
+        model.foreground(true); runCurrent()
+        model.foreground(false)
+        model.accept(true, true); runCurrent()
+        assertTrue(repo.actions.isEmpty())
+        assertFalse(model.state.value.cameraWanted)
+        assertFalse(model.state.value.microphoneWanted)
+    }
+    @Test fun staleEndActionCannotDeclineTheNextIncomingCall() = runModelTest {
+        val repo = FakeCalls(); val model = model(repo)
+        repo.active = call(model.state.value.clientId, "accepted", version = 2)
+        model.foreground(true); runCurrent()
+        val original = model.state.value.call!!.id
+        val endFromCard = { model.end(original) }
+        repo.active = call("caller", incoming = true).copy(id = "next")
+        model.refresh(); runCurrent()
+        repo.actions.clear()
+        endFromCard(); runCurrent()
+        assertTrue(repo.actions.isEmpty())
+        assertTrue(model.state.value.incoming)
+        assertFalse(model.state.value.ending)
+    }
+    @Test fun controlsCheckCurrentAccountBeforeCollectorReleasesOldMedia() = runModelTest {
+        val repo = FakeCalls(); val foundation = FakeFoundation(); val media = FakeMedia()
+        val model = model(repo, foundation, media)
+        repo.active = call(model.state.value.clientId, "accepted", version = 2)
+        model.foreground(true); runCurrent()
+        model.microphone(false); model.camera(false)
+        foundation.state.value = foundation.state.value.copy(session = null)
+        model.microphone(true); model.camera(true)
+        runCurrent()
+        assertEquals(listOf(false), media.microphones)
+        assertEquals(listOf(false), media.cameras)
+        assertEquals(CallPhase.IDLE, media.state.value.phase)
+    }
+    @Test fun staleRefreshAfterLeaseTimeoutCannotRenewOrReattachDevices() = runModelTest {
+        val repo = FakeCalls(); val media = FakeMedia(); val clock = TestClock(now)
+        val model = model(repo, media = media, clock = clock)
+        repo.active = call(model.state.value.clientId, "accepted", version = 2)
+        model.foreground(true); runCurrent()
+        clock.time = now.plusSeconds(36)
+        // A push can trigger reconciliation before the next polling tick.
+        model.refresh(); runCurrent()
+        assertEquals(listOf(DirectCallAction.HEARTBEAT), repo.actions)
+        assertTrue(model.state.value.ending)
+        assertEquals(CallPhase.IDLE, media.state.value.phase)
+        model.refresh(); runCurrent()
+        assertEquals(1, media.connections)
+    }
+    @Test fun heartbeatFailureDoesNotLoopThroughSuccessfulRefreshOrExtendLease() = runModelTest {
+        val repo = FakeCalls(); val media = FakeMedia(); val clock = TestClock(now)
+        val model = model(repo, media = media, clock = clock)
+        repo.active = call(model.state.value.clientId, "accepted", version = 2)
+        model.foreground(true); runCurrent()
+        assertEquals(listOf(DirectCallAction.HEARTBEAT), repo.actions)
+        repo.actions.clear()
+        // Bound the failure streak so a regression cannot hang the test dispatcher.
+        repo.act = { _, _, _ ->
+            if (repo.actions.size <= 4) throw AppFailure(FailureKind.NETWORK, "Сеть недоступна")
+            repo.active!!
+        }
+        clock.time = now.plusSeconds(10)
+        model.refresh(); runCurrent()
+        assertEquals(listOf(DirectCallAction.HEARTBEAT), repo.actions)
+        clock.time = now.plusSeconds(20)
+        model.refresh(); runCurrent()
+        assertEquals(2, repo.actions.size)
+        clock.time = now.plusSeconds(36)
+        advanceTimeBy(1_000); runCurrent()
+        assertTrue(model.state.value.ending)
+        assertEquals(CallPhase.IDLE, media.state.value.phase)
+        assertEquals(2, repo.actions.size)
     }
     @Test fun failedEndStopsDevicesAndNeverReattachesFromPolling() = runModelTest {
         val repo = FakeCalls(); val media = FakeMedia(); val model = model(repo, media = media)
@@ -221,21 +390,26 @@ class DirectCallViewModelTest {
             connections++; devices = microphone to camera; this.clientId = clientId
             state.value = CallState(phase = CallPhase.CONNECTED, directCallId = call.id, conferenceId = call.conferenceId.orEmpty())
         }
-        override fun microphone(enabled: Boolean) { microphones += enabled }
-        override fun camera(enabled: Boolean) { cameras += enabled }
+        override fun microphone(enabled: Boolean, callId: String) { assertEquals(state.value.directCallId, callId); microphones += enabled }
+        override fun camera(enabled: Boolean, callId: String) { assertEquals(state.value.directCallId, callId); cameras += enabled }
         override fun stop(callId: String) { if (state.value.directCallId == callId) state.value = CallState() }
     }
     private class FakeCalls : DirectCallsRepository {
         var active: DirectCall? = null
+        var activeReads = 0
         val starts = mutableListOf<Triple<String, String, String>>()
         val actions = mutableListOf<DirectCallAction>()
         var start: suspend (String, String, String) -> DirectCall = { _, _, _ -> error("unset") }
         var act: suspend (String, DirectCallAction, String) -> DirectCall = { _, _, _ -> active!! }
         var read: suspend (String) -> DirectCall = { active!! }
+        var readActive: suspend () -> DirectCall? = { active }
         override suspend fun startDirectCall(targetUserId: String, clientRequestId: String, clientId: String): DirectCall {
             starts += Triple(targetUserId, clientRequestId, clientId); return start(targetUserId, clientRequestId, clientId)
         }
-        override suspend fun activeDirectCall() = active
+        override suspend fun activeDirectCall(): DirectCall? {
+            activeReads++
+            return readActive()
+        }
         override suspend fun directCall(id: String) = read(id)
         override suspend fun directCallAction(id: String, action: DirectCallAction, clientId: String): DirectCall { actions += action; return act(id, action, clientId) }
     }

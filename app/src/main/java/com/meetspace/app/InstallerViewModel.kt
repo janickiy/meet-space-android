@@ -34,9 +34,26 @@ class InstallerViewModel(private val repository: SshInstallerRepository) : ViewM
     private var observationGeneration = 0
     private var foreground = false
     @Volatile private var input: InputStream? = null
-    private val pendingLoad = viewModelScope.launch {
-        try { mutableState.update { it.copy(pending = repository.pending()) } }
-        catch (_: Exception) { mutableState.update { it.copy(error = "Не удалось прочитать сохранённую установку.") } }
+    private var pendingReadFailed = false
+    private val pendingLoad = viewModelScope.launch { loadPending() }
+
+    private suspend fun loadPending(): Boolean {
+        // StateFlow.update may repeat its lambda. Read the durable ticket exactly once per attempt.
+        val pending = try {
+            repository.pending()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            pendingReadFailed = true
+            mutableState.update { it.copy(screen = InstallScreen.ACCESS,
+                error = "Не удалось прочитать сохранённую установку. Повторите попытку.") }
+            return false
+        }
+        currentCoroutineContext().ensureActive()
+        pendingReadFailed = false
+        mutableState.update { it.copy(pending = pending) }
+        return true
     }
 
     fun start(endpoint: SshEndpoint, domain: String, access: VerifiedInstallationAccess? = null) {
@@ -77,7 +94,8 @@ class InstallerViewModel(private val repository: SshInstallerRepository) : ViewM
         accessExpiry = viewModelScope.launch {
             delay(firstCheckMillis)
             while (credentials === owned) {
-                if (state.value.screen == InstallScreen.ACCESS && !state.value.busy) {
+                val current = state.value
+                if (!current.busy && (current.status?.terminal != false || current.error != null)) {
                     clearAccess()
                     mutableState.update { it.copy(needsAccess = true, credentialReset = it.credentialReset + 1,
                         error = "Срок хранения SSH-доступа истёк. Повторите проверку сервера или введите данные доступа снова.") }
@@ -175,6 +193,11 @@ class InstallerViewModel(private val repository: SshInstallerRepository) : ViewM
             // Never use newly transferred access for a saved job on another server/account.
             pendingLoad.join()
             currentCoroutineContext().ensureActive()
+            // A storage error does not prove that there is no job. Never overwrite an unread ticket.
+            if (pendingReadFailed) {
+                if (!loadPending()) return@execute
+                mutableState.update { it.copy(error = null) }
+            }
             val pending = state.value.pending
             if (state.value.ticket == null && pending != null) {
                 if (pending.endpoint != endpoint || pending.plan.options.domain != options.domain) {
@@ -194,12 +217,13 @@ class InstallerViewModel(private val repository: SshInstallerRepository) : ViewM
                     repository.remember(existing)
                     currentCoroutineContext().ensureActive()
                     mutableState.update { it.copy(plan = plan, ticket = existing, pending = existing, screen = InstallScreen.PROGRESS) }
-                    updateStatus(controlRequest("status", existing))
+                    updateStatus(controlRequest("status", existing), reconnecting = true)
                 } else mutableState.update { it.copy(plan = plan, screen = InstallScreen.PLAN) }
             } else {
                 mutableState.update { it.copy(screen = InstallScreen.PROGRESS) }
-                try { updateStatus(controlRequest("status", ticket)) }
+                try { updateStatus(controlRequest("status", ticket), reconnecting = true) }
                 catch (failure: InstallFailure) {
+                    currentCoroutineContext().ensureActive()
                     if (failure.code != "STATE_UNAVAILABLE") throw failure
                     mutableState.update { it.copy(errorCode = failure.code, error = installErrorMessage(failure.code), needsAccess = false) }
                 }
@@ -215,8 +239,11 @@ class InstallerViewModel(private val repository: SshInstallerRepository) : ViewM
     }
     /** The same saved job ID is reused after an ambiguous SSH response. Never auto-apply. */
     fun apply(confirmed: Boolean, dockerConsent: Boolean, acmeConsent: Boolean, smtpPassword: String = "", adminPassword: String = "") {
-        if (state.value.busy || state.value.needsAccess || !confirmed || !acmeConsent) return
-        val plan = state.value.plan ?: return
+        val current = state.value
+        if (!current.active || current.busy || current.needsAccess || !confirmed || !acmeConsent) return
+        // Once submitted, only an explicit retry after a missing-job response may replay apply.
+        if (current.ticket != null && current.errorCode != "STATE_UNAVAILABLE") return
+        val plan = current.plan ?: return
         if (plan.installDocker && !dockerConsent) return
         if (plan.options.admin == null || plan.existingJobId != null) {
             mutableState.update { it.copy(error = "Проверьте сервер и получите новый план с настройками администратора.") }
@@ -265,7 +292,7 @@ class InstallerViewModel(private val repository: SshInstallerRepository) : ViewM
                 repository.remember(ticket)
                 currentCoroutineContext().ensureActive()
                 mutableState.update { it.copy(plan = plan, ticket = ticket, pending = ticket) }
-                updateStatus(controlRequest("status", ticket))
+                updateStatus(controlRequest("status", ticket), reconnecting = true)
                 observe()
             }
         }
@@ -315,9 +342,12 @@ class InstallerViewModel(private val repository: SshInstallerRepository) : ViewM
         poll = observer
         observer.start()
     }
-    private fun updateStatus(status: InstallStatus) {
-        mutableState.update { it.copy(status = status, screen = InstallScreen.PROGRESS, error = null, errorCode = null) }
-        if (status.state in setOf("completed", "cancelled", "failed")) { clearAccess(); mutableState.update { it.copy(needsAccess = true) } }
+    private fun updateStatus(status: InstallStatus, reconnecting: Boolean = false) {
+        // A terminal failure ends the old attempt. A fresh status check must permit manual resume.
+        val releaseAccess = status.state == "completed" || (!reconnecting && status.state in setOf("cancelled", "failed"))
+        if (releaseAccess) clearAccess()
+        mutableState.update { it.copy(status = status, screen = InstallScreen.PROGRESS, error = null,
+            errorCode = null, needsAccess = releaseAccess || credentials == null) }
     }
     private fun execute(block: suspend () -> Unit) {
         if (state.value.busy) return

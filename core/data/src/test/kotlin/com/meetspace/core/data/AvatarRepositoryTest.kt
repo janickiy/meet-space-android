@@ -5,6 +5,7 @@ import java.util.concurrent.TimeUnit
 import java.util.Base64
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
@@ -116,6 +117,28 @@ class AvatarRepositoryTest {
         failure(FailureKind.INVALID_RESPONSE) { repository.groupAvatar(GROUP) }
         server.enqueue(MockResponse().setHeader("Content-Type", "image/jpeg").setBody(""))
         failure(FailureKind.INVALID_RESPONSE) { repository.userAvatar(OTHER) }
+    }
+
+    @Test fun `chunked avatars accept the size limit while files require the exact byte count`() = runBlocking {
+        // HTTP/2 would deliver MockWebServer's HTTP/1.1 chunk markers as payload.
+        server.protocols = listOf(Protocol.HTTP_1_1)
+        login()
+        val image = jpeg.copyOf(256 * 1024)
+        server.enqueue(MockResponse().setHeader("Content-Type", "image/jpeg").setChunkedBody(Buffer().write(image), 8192))
+        assertArrayEquals(image, repository.userAvatar(OTHER))
+        val api = MeetSpaceApi(client)
+        val url = server.url("/object")
+        server.enqueue(MockResponse().setChunkedBody("xyz", 2))
+        assertArrayEquals("xyz".toByteArray(), api.download(url, null, 3))
+        for (invalid in listOf("xy", "xyzw")) {
+            server.enqueue(MockResponse().setChunkedBody(invalid, 2))
+            try {
+                api.download(url, null, 3)
+                fail("Expected a size mismatch")
+            } catch (_: InvalidContract) {
+                // Chunked responses have no declared length, so validate the bytes actually read.
+            }
+        }
     }
 
     @Test fun `image redirect never forwards bearer or cookie to a different endpoint`() = runBlocking {

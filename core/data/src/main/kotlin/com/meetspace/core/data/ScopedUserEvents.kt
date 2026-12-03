@@ -32,7 +32,13 @@ internal class ScopedUserEvents(api: MeetSpaceApi, origin: String, ticket: Strin
         }
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) { terminate(webSocket, false) }
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            terminate(webSocket, response?.code !in setOf(401, 403))
+            val status = response?.code
+            val retryable = when {
+                status != null -> status == 408 || status == 429 || status in 500..599
+                t is javax.net.ssl.SSLException || t is java.net.ProtocolException -> false
+                else -> t is java.io.IOException
+            }
+            terminate(webSocket, retryable, rateLimited = status == 429)
         }
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { terminate(webSocket, code !in setOf(1008, 4001, 4003)) }
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { terminate(webSocket, true) }
@@ -40,10 +46,11 @@ internal class ScopedUserEvents(api: MeetSpaceApi, origin: String, ticket: Strin
     private fun offer(webSocket: WebSocket, event: UserEvent) {
         if (!closed.get() && channel.trySend(event).isFailure) terminate(webSocket, true)
     }
-    private fun terminate(webSocket: WebSocket, retryable: Boolean) {
-        if (closed.compareAndSet(false, true)) channel.close(UserEventsDisconnected(retryable))
+    private fun terminate(webSocket: WebSocket, retryable: Boolean, rateLimited: Boolean = false) {
+        if (closed.compareAndSet(false, true)) channel.close(UserEventsDisconnected(retryable, rateLimited))
         webSocket.cancel()
     }
+    fun onClosed(release: () -> Unit) = channel.invokeOnClose { release() }
     override fun close() {
         if (closed.compareAndSet(false, true)) channel.cancel()
         socket.cancel()

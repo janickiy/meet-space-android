@@ -111,6 +111,33 @@ class MessagingRepositoryTest {
         assertEquals(first.body.readUtf8(), second.body.readUtf8())
         assertEquals("POST", first.method); assertEquals("/api/v1/conversations/$CHAT/messages", first.path)
     }
+    @Test fun `meeting and conversation sends share payload rules but keep their own routes`() = runBlocking {
+        login()
+        val input = ChatMessageInput(REQUEST, "  Первая\nВторая  ", OTHER, listOf(FILE))
+        server.enqueue(json(item(message())))
+        repository.sendMessage(CHAT, input)
+        val personal = take()
+        server.enqueue(json(item(message().replace("conversationId", "conferenceId"))))
+        repository.sendMeetingMessage(CHAT, input)
+        val meeting = take()
+        assertEquals("/api/v1/conversations/$CHAT/messages", personal.path)
+        assertEquals("/api/v1/conferences/$CHAT/messages", meeting.path)
+        val expected = wireJson.parseToJsonElement(
+            """{"clientRequestId":"$REQUEST","text":"Первая\nВторая","replyTo":"$OTHER","attachmentIds":["$FILE"]}"""
+        )
+        for (request in listOf(personal, meeting)) {
+            assertEquals("POST", request.method)
+            assertEquals(expected, wireJson.parseToJsonElement(request.body.readUtf8()))
+        }
+        val count = server.requestCount
+        for (invalid in listOf(input.copy(replyTo = "bad"), input.copy(attachmentIds = listOf(FILE, FILE)),
+            input.copy(text = " ", attachmentIds = emptyList()))) {
+            assertFailure(FailureKind.VALIDATION) { repository.sendMessage(CHAT, invalid) }
+            assertFailure(FailureKind.VALIDATION) { repository.sendMeetingMessage(CHAT, invalid) }
+        }
+        assertEquals(count, server.requestCount)
+    }
+
     @Test fun `forwarding preserves original author and server copied attachments in destination`() = runBlocking {
         login()
         val attachment = """{"id":"$FILE","conversationId":"$CHAT","filename":"note.txt","mimeType":"text/plain","size":5,"status":"attached","messageId":"$MESSAGE"}"""
@@ -170,6 +197,37 @@ class MessagingRepositoryTest {
         take(); val request = take(); assertEquals("PUT", request.method); assertArrayEquals(bytes, request.body.readByteArray())
         assertEquals("Bearer access", request.getHeader("Authorization")); assertNull(request.getHeader("Cookie"))
         assertEquals("/api/v1/conversations/$CHAT/attachments/$FILE/finalize", take().path)
+    }
+    @Test fun `retry after lost finalize reuses the ready chat attachment without a second PUT`() = runBlocking {
+        login()
+        val bytes = "hello".toByteArray()
+        val digest = hash(bytes)
+        val path = "/api/v1/conversations/$CHAT/attachments/$FILE/content"
+        val before = server.requestCount
+        server.enqueue(json("""{"item":${attachment("pending")},"uploadUrl":"$path"}"""))
+        server.enqueue(json(item(attachment("pending", digest))))
+        server.enqueue(MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        assertFailure(FailureKind.NETWORK) { repository.uploadAttachment(CHAT, "a.txt", "text/plain", bytes, REQUEST) }
+        val first = take()
+        assertEquals("PUT", take().method)
+        assertTrue(take().path!!.endsWith("/finalize"))
+        server.enqueue(json("""{"item":${attachment("ready", digest)},"uploadUrl":"$path"}"""))
+        server.enqueue(MockResponse().setResponseCode(409)) // PUT is rejected once the file is ready.
+        val result = repository.uploadAttachment(CHAT, "a.txt", "text/plain", bytes, REQUEST)
+        assertEquals(FILE, result.id)
+        assertEquals(first.body.readUtf8(), take().body.readUtf8())
+        assertEquals(4, server.requestCount - before)
+    }
+    @Test fun `completed chat upload with changed bytes cannot be reused or overwritten`() = runBlocking {
+        login()
+        val before = server.requestCount
+        val path = "/api/v1/conversations/$CHAT/attachments/$FILE/content"
+        server.enqueue(json("""{"item":${attachment("ready", hash("other".toByteArray()))},"uploadUrl":"$path"}"""))
+        server.enqueue(MockResponse().setResponseCode(409))
+        assertFailure(FailureKind.INVALID_RESPONSE) {
+            repository.uploadAttachment(CHAT, "a.txt", "text/plain", "hello".toByteArray(), REQUEST)
+        }
+        assertEquals(1, server.requestCount - before)
     }
     @Test fun `CSV picker plain text MIME is normalized before init and checksum validation`() = runBlocking {
         login(); val bytes = "a,b\nc".toByteArray(); val digest = hash(bytes)
@@ -325,6 +383,69 @@ class MessagingRepositoryTest {
         assertEquals("/api/v1/folders/$OTHER/items/conference/$CHAT", put.path)
         assertEquals("Bearer access", put.getHeader("Authorization"))
     }
+    @Test fun `event upgrade separates unsupported routes from temporary failures and detaches closed sockets`() = runBlocking {
+        login()
+        for ((code, retryable) in listOf(401 to false, 403 to false, 404 to false, 400 to false, 429 to true, 503 to true)) {
+            server.enqueue(json("""{"ticket":"${"a".repeat(43)}"}"""))
+            server.enqueue(MockResponse().setResponseCode(code))
+            val session = repository.openUserEvents()
+            val cause = withTimeout(3000) { session.events.receiveCatching().exceptionOrNull() }
+            assertTrue(cause is UserEventsDisconnected)
+            assertEquals("HTTP $code", retryable, (cause as UserEventsDisconnected).retryable)
+            assertEquals(code == 429, cause.rateLimited)
+            withTimeout(3000) { while (repository.socketOwner("userEvents") === session) kotlinx.coroutines.delay(5) }
+        }
+    }
+
+    @Test fun `server policy is terminal but interrupted event stream is recoverable`() = runBlocking {
+        login()
+        for ((code, retryable) in listOf(1008 to false, 1011 to true)) {
+            server.enqueue(json("""{"ticket":"${"a".repeat(43)}"}"""))
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) { webSocket.close(code, "fixture") }
+            }))
+            val session = repository.openUserEvents()
+            assertEquals("connected", withTimeout(3000) { session.events.receive() }.type)
+            val cause = withTimeout(3000) { session.events.receiveCatching().exceptionOrNull() }
+            assertTrue(cause is UserEventsDisconnected)
+            assertEquals(retryable, (cause as UserEventsDisconnected).retryable)
+            withTimeout(3000) { while (repository.socketOwner("userEvents") === session) kotlinx.coroutines.delay(5) }
+        }
+    }
+
+    @Test fun `event backlog is bounded and requests reconciliation after overflow`() = runBlocking {
+        login()
+        server.enqueue(json("""{"ticket":"${"a".repeat(43)}"}"""))
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) { repeat(65) { webSocket.send(event()) } }
+        }))
+        val session = repository.openUserEvents()
+        withTimeout(3000) { while (repository.socketOwner("userEvents") === session) kotlinx.coroutines.delay(5) }
+        assertEquals("connected", session.events.receive().type)
+        repeat(63) { assertEquals("message.created", session.events.receive().type) }
+        val cause = session.events.receiveCatching().exceptionOrNull()
+        assertTrue(cause is UserEventsDisconnected && cause.retryable)
+    }
+
+    @Test fun `closed event streams detach without dropping their replacement`() = runBlocking {
+        login()
+        suspend fun open(): UserEvents {
+            server.enqueue(json("""{"ticket":"${"a".repeat(43)}"}"""))
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, reason) }
+            }))
+            val session = repository.openUserEvents()
+            assertEquals("connected", withTimeout(3000) { session.events.receive() }.type)
+            return session
+        }
+        val first = open()
+        val second = open()
+        first.close()
+        assertSame(second, repository.socketOwner("userEvents"))
+        second.close()
+        assertNull("Closed event stream must not be owned by the process", repository.socketOwner("userEvents"))
+    }
+
     @Test fun `global socket uses only ticket without conference subprotocol and closes on logout`() = runBlocking {
         login(); server.enqueue(json("""{"ticket":"${"a".repeat(43)}"}"""))
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
@@ -396,4 +517,10 @@ private class MessagingCredentials : CredentialStore {
     override suspend fun read(scope: SessionScope) = values[scope]
     override suspend fun write(scope: SessionScope, credential: StoredCredential) { values[scope] = credential }
     override suspend fun delete(scope: SessionScope) { values.remove(scope) }
+}
+
+// Check the strong edge directly. The VM may postpone GC even after the owner has let go.
+internal fun DefaultFoundationRepository.socketOwner(name: String): Any? {
+    val field = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)
+    return (field as java.util.concurrent.atomic.AtomicReference<*>).get()
 }

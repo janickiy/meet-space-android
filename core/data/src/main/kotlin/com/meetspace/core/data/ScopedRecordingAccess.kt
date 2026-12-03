@@ -8,13 +8,17 @@ import java.io.OutputStream
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import javax.net.ssl.SSLException
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import okhttp3.*
 
 /** A capability belongs to exactly one identity; closing it cancels pending requests and existing readers. */
 internal class ScopedRecordingAccess(
+    val conferenceId: String,
+    val recordingId: String,
     override val file: RecordingFile,
     private val url: HttpUrl,
     private val client: OkHttpClient,
@@ -33,43 +37,41 @@ internal class ScopedRecordingAccess(
         catch (error: Exception) { call.cancel(); synchronized(gate) { calls.remove(call) }; throw safeFailure(error) }
     }
 
-    override suspend fun copyTo(destination: OutputStream, onProgress: (Long) -> Unit): Long = suspendCancellableCoroutine { continuation ->
-        continuation.invokeOnCancellation { close() }
-        val call = try { newCall(0, null) } catch (error: Exception) {
-            if (continuation.isActive) continuation.resumeWithException(safeFailure(error))
-            return@suspendCancellableCoroutine
-        }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                close()
-                if (continuation.isActive) continuation.resumeWithException(safeFailure(e))
-            }
-            override fun onResponse(call: Call, response: Response) {
-                val buffer = ByteArray(64 * 1024)
-                try {
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    var total = 0L
-                    responseStream(call, response, 0, null).use { stream ->
-                        while (true) {
-                            val count = stream.input.read(buffer)
-                            if (count == -1) break
-                            if (!continuation.isActive) throw unavailable()
-                            try { destination.write(buffer, 0, count) }
-                            catch (_: IOException) { throw RecordingReadException(FailureKind.STORAGE, "Не удалось сохранить файл в выбранном месте.") }
-                            digest.update(buffer, 0, count)
-                            total += count
-                            onProgress(total)
-                        }
+    override suspend fun copyTo(destination: OutputStream, onProgress: (Long) -> Unit): Long = coroutineScope {
+        // Cancellation must interrupt the HTTP read, but cannot return the destination to
+        // the caller until any write in progress has finished and the buffer is cleared.
+        val transfer = async(Dispatchers.IO) {
+            val buffer = ByteArray(64 * 1024)
+            try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                var total = 0L
+                open().use { stream ->
+                    while (true) {
+                        ensureActive()
+                        val count = stream.input.read(buffer)
+                        if (count == -1) break
+                        ensureActive()
+                        try { destination.write(buffer, 0, count) }
+                        catch (_: IOException) { throw RecordingReadException(FailureKind.STORAGE, "Не удалось сохранить файл в выбранном месте.") }
+                        ensureActive()
+                        digest.update(buffer, 0, count)
+                        total += count
+                        onProgress(total)
                     }
-                    val checksum = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (file.checksumSha256 != null && checksum != file.checksumSha256) throw invalid()
-                    if (continuation.isActive) continuation.resume(total)
-                } catch (error: Exception) {
-                    response.close()
-                    if (continuation.isActive) continuation.resumeWithException(safeFailure(error))
-                } finally { buffer.fill(0); close() }
+                }
+                val checksum = digest.digest().joinToString("") { "%02x".format(it) }
+                if (file.checksumSha256 != null && checksum != file.checksumSha256) throw invalid()
+                total
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                ensureActive()
+                throw safeFailure(error)
+            } finally {
+                buffer.fill(0)
             }
-        })
+        }
+        try { transfer.await() } finally { close() }
     }
 
     private fun newCall(position: Long, length: Long?): Call = synchronized(gate) {

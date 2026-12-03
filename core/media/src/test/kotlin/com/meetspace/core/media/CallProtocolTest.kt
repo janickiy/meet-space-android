@@ -33,6 +33,21 @@ class CallProtocolTest {
     @Test fun `wrong screen binding is rejected`() = rejects {
         CallProtocol.catalog(safeObject("""{"tracks":[{"id":"$id","mediaPeerId":"$id","participantId":"$id","streamId":"$id","kind":"video","source":"video/screen"}]}"""))
     }
+    @Test fun `only an unanswered offer can receive an answer or rollback`() {
+        val gate = NegotiationGate()
+        assertFalse(gate.awaitingAnswer(null))
+        val first = gate.begin()!!
+        assertFalse(gate.awaitingAnswer(""))
+        first.request = id
+        assertFalse(gate.awaitingAnswer(null))
+        assertFalse(gate.awaitingAnswer("old"))
+        assertTrue(gate.awaitingAnswer(id))
+        first.ready = "ready"
+        assertFalse(gate.awaitingAnswer(id))
+        assertTrue(gate.acknowledge("ready"))
+        assertFalse(gate.awaitingAnswer(id))
+    }
+
     @Test fun `only matching ready ack frees negotiation slot`() {
         val gate = NegotiationGate(); val first = gate.begin()!!
         assertNull(gate.begin()); gate.remote(5); gate.changed()

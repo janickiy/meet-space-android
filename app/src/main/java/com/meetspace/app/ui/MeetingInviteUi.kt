@@ -7,7 +7,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -15,7 +14,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
-import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -39,6 +38,7 @@ internal fun MeetingLinkInvitationDialog(
     close: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val clipboard = rememberSensitiveClipboard()
     Dialog(close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
             Modifier.padding(horizontal = 16.dp, vertical = 12.dp).widthIn(max = 680.dp).fillMaxWidth()
@@ -64,7 +64,7 @@ internal fun MeetingLinkInvitationDialog(
                 ) {
                     Text(meetingTitle, fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold)
                     if (invitationLink == null) {
-                        MeetingInvitationActions(null, onInviteParticipants, Modifier.fillMaxWidth())
+                        MeetingInvitationActions(null, onInviteParticipants, clipboard, Modifier.fillMaxWidth())
                     } else {
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
                             val wide = maxWidth / LocalDensity.current.fontScale >= 520.dp
@@ -74,7 +74,7 @@ internal fun MeetingLinkInvitationDialog(
                                     horizontalArrangement = Arrangement.spacedBy(24.dp),
                                     verticalAlignment = Alignment.Top,
                                 ) {
-                                    MeetingInvitationActions(invitationLink, onInviteParticipants, Modifier.weight(1f))
+                                    MeetingInvitationActions(invitationLink, onInviteParticipants, clipboard, Modifier.weight(1f))
                                     MeetingInvitationQrFigure(invitationLink, Modifier.width(180.dp))
                                 }
                             } else {
@@ -83,7 +83,7 @@ internal fun MeetingLinkInvitationDialog(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(20.dp),
                                 ) {
-                                    MeetingInvitationActions(invitationLink, onInviteParticipants, Modifier.fillMaxWidth())
+                                    MeetingInvitationActions(invitationLink, onInviteParticipants, clipboard, Modifier.fillMaxWidth())
                                     MeetingInvitationQrFigure(invitationLink, Modifier.width(160.dp))
                                 }
                             }
@@ -96,9 +96,8 @@ internal fun MeetingLinkInvitationDialog(
 }
 
 @Composable
-private fun MeetingInvitationActions(link: String?, inviteParticipants: (() -> Unit)?, modifier: Modifier) {
+private fun MeetingInvitationActions(link: String?, inviteParticipants: (() -> Unit)?, clipboard: Clipboard, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
-    val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     var copied by remember(link) { mutableStateOf(false) }
     var copyFailed by remember(link) { mutableStateOf(false) }
@@ -114,7 +113,7 @@ private fun MeetingInvitationActions(link: String?, inviteParticipants: (() -> U
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
-                    SelectionContainer {
+                    SensitiveSelectionContainer {
                         Text(link, Modifier.testTag("meeting-invite-link"), fontSize = 16.sp, lineHeight = 22.sp)
                     }
                 }

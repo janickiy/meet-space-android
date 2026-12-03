@@ -20,20 +20,15 @@ import com.meetspace.core.model.ThemeMode
 /** Shared tokens from the MeetSpace Android concept (8766) and its three-tab shell. */
 object MeetSpaceTokens {
     val MinimumTouchTarget = 48.dp
-    val FormWidth = 460.dp
-    val ContentWidth = 1040.dp
-    val PagePadding = 24.dp
     val CardShape = RoundedCornerShape(24.dp)
     val BrandBlue = Color(0xFF6264D9)
-    val BrandViolet = Color(0xFF8545FF)
-    val BrandCyan = Color(0xFF00B9F4)
 }
 
 private val LightColors = lightColorScheme(
-    primary = Color(0xFF6264D9),
+    primary = MeetSpaceTokens.BrandBlue,
     onPrimary = Color.White,
     primaryContainer = Color(0xFFEEEFFE),
-    onPrimaryContainer = Color(0xFF6264D9),
+    onPrimaryContainer = MeetSpaceTokens.BrandBlue,
     secondary = Color(0xFF5976BE),
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFEEEFFE),
@@ -96,7 +91,7 @@ private val DarkColors = darkColorScheme(
     surfaceContainerHighest = Color(0xFF414148),
     inverseSurface = Color(0xFFF3F3FA),
     inverseOnSurface = Color(0xFF292B3B),
-    inversePrimary = Color(0xFF6264D9),
+    inversePrimary = MeetSpaceTokens.BrandBlue,
     outline = Color(0xFF8D8D9B),
     outlineVariant = Color(0xFF36394C),
     error = Color(0xFFFF8C97),

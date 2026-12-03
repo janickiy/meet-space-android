@@ -3,6 +3,7 @@ package com.meetspace.core.data
 import com.meetspace.core.model.*
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
@@ -93,6 +94,29 @@ class RecordingsRepositoryTest {
         assertEquals("Bearer access", request.getHeader("Authorization")); assertNull(request.getHeader("Cookie"))
         server.enqueue(json("""{"error":"recording_active"}""").setResponseCode(409))
         try { repository.deleteRecording(CONFERENCE, RECORD); fail("Conflict expected") } catch (error: AppFailure) { assertEquals(FailureKind.CONFLICT, error.kind) }
+    }
+
+    @Test fun `deleting a recording revokes its access without interrupting another recording`() = runBlocking {
+        login()
+        val deleted = access()
+        server.enqueue(json(item(card().replace(RECORD, OTHER))))
+        val retained = repository.recordingAccess(CONFERENCE, OTHER, FILE)
+        take()
+        try {
+            server.enqueue(json("""{"status":"success"}"""))
+            repository.deleteRecording(CONFERENCE, RECORD)
+            take()
+            assertReadFailure(FailureKind.SESSION_EXPIRED) { deleted.open() }
+
+            server.enqueue(media("hello"))
+            val output = ByteArrayOutputStream()
+            assertEquals(5L, retained.copyTo(output))
+            assertEquals("hello", output.toString("UTF-8"))
+            assertEquals("/signed?signature=private", take().path)
+        } finally {
+            deleted.close()
+            retained.close()
+        }
     }
 
     @Test fun `list uses conference scoped offset and preserves next page before ready filtering`() = runBlocking {
@@ -215,10 +239,44 @@ class RecordingsRepositoryTest {
     }
     @Test fun `cancel download immediately closes lease and retains no completed result`() = runBlocking {
         login(); val access = access()
-        server.enqueue(media("hello").setBodyDelay(2, TimeUnit.SECONDS))
-        val job = launch(Dispatchers.IO) { access.copyTo(ByteArrayOutputStream()) }
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val destination = ByteArrayOutputStream()
+        val job = launch(Dispatchers.IO) { access.copyTo(destination) }
         withContext(Dispatchers.IO) { take() }
-        job.cancelAndJoin()
+        withTimeout(2_000) { job.cancelAndJoin() } // Shorter than the fixture's 3 s read timeout.
+        assertEquals(0, destination.size())
+        assertReadFailure(FailureKind.SESSION_EXPIRED) { access.open() }
+        val retry = access()
+        server.enqueue(media("hello"))
+        assertEquals(5L, retry.copyTo(destination))
+        assertEquals("hello", destination.toString("UTF-8"))
+    }
+    @Test fun `cancelling an export waits for the active write before the caller closes the document`() = runBlocking {
+        login(); val access = access()
+        server.enqueue(media("hello"))
+        val writing = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val events = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val sink = object : ByteArrayOutputStream() {
+            override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                writing.complete(Unit)
+                check(release.await(5, TimeUnit.SECONDS))
+                super.write(bytes, offset, length)
+                events.add("write")
+            }
+            override fun close() { events.add("close") }
+        }
+        val export = launch { sink.use { access.copyTo(it) { events.add("progress") } } }
+        try {
+            withTimeout(5_000) { writing.await() }
+            export.cancel()
+            yield()
+            assertFalse("A cancelled caller closed a document while OkHttp was writing", export.isCompleted)
+        } finally {
+            release.countDown()
+            export.join()
+        }
+        assertEquals(listOf("write", "close"), events.toList())
         assertReadFailure(FailureKind.SESSION_EXPIRED) { access.open() }
     }
     @Test fun `disabled transcript retains existing ready text metadata and summary`() = runBlocking {

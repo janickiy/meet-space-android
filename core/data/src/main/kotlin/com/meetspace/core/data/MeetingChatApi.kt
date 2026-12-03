@@ -6,7 +6,6 @@ import com.meetspace.core.data.MessagingApi.Companion.fileInput
 import com.meetspace.core.data.MessagingApi.Companion.id
 import com.meetspace.core.data.MessagingApi.Companion.input
 import com.meetspace.core.data.MessagingApi.Companion.inputId
-import com.meetspace.core.data.MessagingApi.Companion.inputText
 import com.meetspace.core.data.MessagingApi.Companion.instant
 import com.meetspace.core.data.MessagingApi.Companion.item
 import com.meetspace.core.data.MessagingApi.Companion.items
@@ -27,13 +26,13 @@ import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Adapter for Go's /conferences/:id/messages and /chat/read, not /conversations. */
-internal class MeetingChatApi(private val api: MeetSpaceApi) {
+internal class MeetingChatApi(private val api: MeetSpaceApi, private val wire: MessagingApi) {
     suspend fun list(origin: String, token: String, id: String, cursor: String?, limit: Int): MeetingChatPage {
         inputId(id)
-        if (limit !in 1..100 || cursor != null && cursorSequence(cursor, id) == null) input()
-        val before = cursor?.let { cursorSequence(it, id) }
+        if (limit !in 1..100) input()
+        val before = cursor?.let { cursorSequence(it, id) ?: input() }
         val parameters = buildMap { put("limit", limit.toString()); cursor?.let { put("before", it) } }
-        val body = request(origin, token, path(id) + "messages", query = parameters)
+        val body = wire.request(origin, token, path(id) + "messages", query = parameters)
         val messages = body.items(limit).map { message(it, id) }
         if (messages.map { it.id }.distinct().size != messages.size ||
             messages.zipWithNext().any { (first, second) -> first.sequence >= second.sequence } ||
@@ -44,16 +43,12 @@ internal class MeetingChatApi(private val api: MeetSpaceApi) {
     }
 
     suspend fun send(origin: String, token: String, id: String, input: ChatMessageInput): MeetingChatMessage {
-        if (input.attachmentIds.size > 5 || input.attachmentIds.distinct().size != input.attachmentIds.size) input()
-        input.attachmentIds.forEach(::inputId)
-        val payload = fields("clientRequestId" to inputId(input.clientRequestId),
-            "text" to inputText(input.text, 4000, input.attachmentIds.isEmpty(), multiline = true),
-            "replyTo" to input.replyTo?.let(::inputId), "attachmentIds" to input.attachmentIds)
-        return message(request(origin, token, path(id) + "messages", "POST", payload).item(), id)
+        val payload = MessagingApi.messagePayload(input)
+        return message(wire.request(origin, token, path(id) + "messages", "POST", payload).item(), id)
     }
 
     suspend fun read(origin: String, token: String, id: String, messageId: String? = null): ChatReadState {
-        val body = request(origin, token, path(id) + listOf("chat", "read"),
+        val body = wire.request(origin, token, path(id) + listOf("chat", "read"),
             if (messageId == null) "GET" else "PUT", messageId?.let { fields("messageId" to inputId(it)) }).item()
         return ChatReadState(body.count("unreadCount"), body.optionalId("lastReadMessageId"))
     }
@@ -71,7 +66,7 @@ internal class MeetingChatApi(private val api: MeetSpaceApi) {
                 if (it.checksum.isNotEmpty() && it.checksum != digest) throw InvalidContract()
             }
         }
-        val init = request(origin, token, target + "init", "POST",
+        val init = wire.request(origin, token, target + "init", "POST",
             fields("clientRequestId" to inputId(requestId), "filename" to name, "mimeType" to expectedMime, "size" to bytes.size))
         val pending = checked(init.item())
         val content = target + listOf(pending.id, "content")
@@ -85,7 +80,7 @@ internal class MeetingChatApi(private val api: MeetSpaceApi) {
         }
         val uploaded = checked(parse(api.upload(origin, content, token, bytes)).item(), pending.id)
         if (uploaded.status != "pending" || uploaded.checksum != digest) throw InvalidContract()
-        return checked(request(origin, token, target + listOf(pending.id, "finalize"), "POST").item(), pending.id).also {
+        return checked(wire.request(origin, token, target + listOf(pending.id, "finalize"), "POST").item(), pending.id).also {
             if (it.status != "ready" || it.checksum != digest) throw InvalidContract()
         }
     }
@@ -97,7 +92,7 @@ internal class MeetingChatApi(private val api: MeetSpaceApi) {
             attachment.size !in 1..MessagingApi.MAX_FILE_BYTES.toLong() ||
             !attachment.checksum.matches(Regex("[a-f0-9]{64}"))) input()
         inputId(messageId)
-        val body = request(origin, token, path(id) + listOf("attachments", attachment.id, "download"))
+        val body = wire.request(origin, token, path(id) + listOf("attachments", attachment.id, "download"))
         val now = Instant.now()
         val expiry = body.instant("expiresAt")
         if (expiry <= now || expiry > now.plusSeconds(3600)) throw InvalidContract()
@@ -116,10 +111,6 @@ internal class MeetingChatApi(private val api: MeetSpaceApi) {
         if (sha256(bytes) != attachment.checksum) { bytes.fill(0); throw InvalidContract() }
         return bytes
     }
-
-    private suspend fun request(origin: String, token: String, path: List<String>, method: String = "GET",
-        payload: JsonObject? = null, query: Map<String, String> = emptyMap()): JsonObject =
-        parse(api.authenticatedRequest(origin, path, token, query, method, payload?.toString()))
 
     private fun path(id: String) = listOf("conferences", inputId(id))
 

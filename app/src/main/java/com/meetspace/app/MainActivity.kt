@@ -1,8 +1,13 @@
 package com.meetspace.app
 
+import android.os.Build
 import android.os.Bundle
 import android.content.Intent
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
@@ -29,7 +34,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
-import com.meetspace.app.ui.CallHost
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.ui.graphics.luminance
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -52,6 +58,43 @@ import com.meetspace.core.media.CallPhase
 import com.meetspace.core.designsystem.MeetSpaceTheme
 
 class MainActivity : ComponentActivity() {
+    // Default-network callbacks may replace the active network without an intervening loss.
+    private suspend fun observeMessagingNetwork(model: MessagingViewModel) {
+        val manager = getSystemService(ConnectivityManager::class.java)
+        var listening = true
+        var current: Network? = null
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (!listening || network == current) return
+                current = network
+                model.defaultNetworkChanged(available = true)
+            }
+
+            override fun onLost(network: Network) {
+                if (!listening || network != current) return
+                current = null
+                model.defaultNetworkChanged(available = false)
+            }
+        }
+        val registered = try {
+            manager?.registerDefaultNetworkCallback(callback, Handler(Looper.getMainLooper()))
+            manager != null
+        } catch (_: RuntimeException) {
+            // When Android refuses registration, keep the transport's own retries.
+            false
+        }
+        try {
+            if (registered) current = manager?.activeNetwork
+            model.defaultNetworkChanged(available = !registered || current != null)
+            model.foreground(true)
+            awaitCancellation()
+        } finally {
+            listening = false
+            model.foreground(false)
+            if (registered) manager?.unregisterNetworkCallback(callback)
+        }
+    }
+
     private val openInbox = MutableStateFlow(false)
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -68,6 +111,7 @@ class MainActivity : ComponentActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(false)
         enableEdgeToEdge()
         val meetSpace = application as MeetSpaceApplication
         val repository = meetSpace.repository
@@ -75,8 +119,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             val model: FoundationViewModel = viewModel(factory = FoundationViewModel.Factory(repository, meetSpace.pushController::beforeIdentityChange))
             val recordingsModel: RecordingsViewModel = viewModel(factory = RecordingsViewModel.Factory(repository, meetSpace.meetingsRepository, meetSpace.recordingsRepository))
-            val recordingsState = recordingsModel.state.collectAsStateWithLifecycle().value
-            val recordingPlayback = recordingsModel.playback.collectAsStateWithLifecycle().value
+            val recordingsVisibility = remember(recordingsModel) {
+                recordingsModel.state.map { it.visible }.distinctUntilChanged()
+            }
+            val initialRecordingsVisible = remember(recordingsModel) { recordingsModel.state.value.visible }
+            val recordingsVisible = recordingsVisibility.collectAsStateWithLifecycle(initialRecordingsVisible).value
             val foundationHolder = rememberSaveableStateHolder()
             val messagingModel: MessagingViewModel = viewModel(factory = MessagingViewModel.Factory(
                 repository, meetSpace.messagingRepository, meetSpace.outgoingMessageStore, meetSpace.hiddenChatMessages,
@@ -97,7 +144,10 @@ class MainActivity : ComponentActivity() {
             IncomingCallRingtone(directSession)
             val requestedInbox = openInbox.collectAsStateWithLifecycle().value
             val meetingsState = meetingsModel.state.collectAsStateWithLifecycle().value
-            val callState = meetSpace.callEngine.state.collectAsStateWithLifecycle().value
+            val callEngine = meetSpace.callEngine
+            val callState = callEngine.presentationState.collectAsStateWithLifecycle(
+                initialValue = remember(callEngine) { callEngine.state.value.withoutTelemetry() },
+            ).value
             val callDiscussion: CallDiscussionViewModel = viewModel(factory = CallDiscussionViewModel.Factory(repository, meetSpace.meetingChatRepository, meetSpace.meetingsRepository, meetSpace.recordingsRepository, meetSpace.outgoingMessageStore))
             val callDetails = callDiscussion.state.collectAsStateWithLifecycle().value
             LaunchedEffect(callState.conferenceId, callState.phase, callState.participantId, callState.participants, callState.discussionRevision, callState.recordingRevision, callState.directCallId) {
@@ -123,27 +173,28 @@ class MainActivity : ComponentActivity() {
                 }
             }
             val state = model.state.collectAsStateWithLifecycle().value
+            when (state.screen) {
+                FoundationScreen.LOGIN, FoundationScreen.REGISTER, FoundationScreen.INSTALLER -> ProtectCredentialScreen()
+                else -> Unit
+            }
             val callMinimized = rememberSaveable(callState.conferenceId, state.repository.selectedProfile?.id, state.repository.session?.user?.id) { mutableStateOf(false) }
             val pushState = meetSpace.pushController.state.collectAsStateWithLifecycle().value
             val sshModel: SshWizardViewModel = viewModel(factory = SshWizardViewModel.Factory(meetSpace.sshRepository))
             val installerModel: InstallerViewModel = viewModel(factory = InstallerViewModel.Factory(meetSpace.installerRepository))
-            val installState = installerModel.state.collectAsStateWithLifecycle().value
-            val sshState = sshModel.state.collectAsStateWithLifecycle().value
             LaunchedEffect(state.screen) {
                 if (state.screen != FoundationScreen.INSTALLER) {
                     sshModel.reset()
                     installerModel.detach()
                 }
             }
-            LaunchedEffect(requestedInbox, state.repository.session?.user?.id, recordingsState.visible) {
+            LaunchedEffect(requestedInbox, state.repository.session?.user?.id, recordingsVisible) {
                 // A notification is an explicit navigation request even when Foundation is
                 // temporarily outside composition behind the recording/player route.
-                if (requestedInbox && state.repository.session != null && recordingsState.visible) recordingsModel.close()
+                if (requestedInbox && state.repository.session != null && recordingsVisible) recordingsModel.close()
             }
             LaunchedEffect(messagingModel) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                    messagingModel.foreground(true)
-                    try { awaitCancellation() } finally { messagingModel.foreground(false) }
+                    observeMessagingNetwork(messagingModel)
                 }
             }
             LaunchedEffect(installerModel) {
@@ -169,6 +220,8 @@ class MainActivity : ComponentActivity() {
             }
             val avatarScope = listOf(state.repository.selectedProfile?.id, state.repository.selectedProfile?.origin,
                 state.repository.session?.user?.id).joinToString("|")
+            val avatarEditor = viewModel<AvatarEditorViewModel>()
+            SideEffect { avatarEditor.bindAccount(avatarScope.takeIf { state.repository.session != null }) }
             val avatarLoader = remember(avatarScope) {
                 AvatarImageLoader(user = repository::userAvatar, group = meetSpace.messagingRepository::groupAvatar,
                     isCurrent = {
@@ -191,6 +244,16 @@ class MainActivity : ComponentActivity() {
                 }
                 val authIdentity = state.repository.selectedProfile?.id to state.repository.session?.user?.id
                 val lastIdentity = remember { mutableStateOf(authIdentity) }
+                val accountChangeMessage = remember(authIdentity) { mutableStateOf<String?>(null) }
+                val changeAccount: (() -> Unit) -> Unit = { action ->
+                    when {
+                        directCalls.state.value.active ->
+                            accountChangeMessage.value = "Сначала завершите личный звонок, чтобы изменить аккаунт."
+                        meetSpace.callEngine.state.value.visible ->
+                            accountChangeMessage.value = "Сначала завершите встречу, чтобы изменить аккаунт."
+                        else -> action()
+                    }
+                }
                 val newChatRequested = remember(authIdentity) { mutableStateOf(false) }
                 val foldersRequested = remember(authIdentity) { mutableStateOf(false) }
                 val callsSearchVisible = remember(authIdentity) { mutableStateOf(false) }
@@ -203,12 +266,15 @@ class MainActivity : ComponentActivity() {
                 val legacyNotificationSettings = remember(notificationScope) { mutableStateOf(false) }
                 val notificationConversationRequest = remember(notificationScope) { mutableStateOf(0) }
                 val showNotifications: () -> Unit = {
-                    if (messagingState.notificationFilter != NotificationFilter.ALL) messagingModel.actions.notificationFilter(NotificationFilter.ALL)
+                    if (messagingModel.state.value.notificationFilter != NotificationFilter.ALL) messagingModel.actions.notificationFilter(NotificationFilter.ALL)
                     else messagingModel.loadNotifications()
                     notificationPanel.value = true
                 }
+                val notificationUnread = messagingState.notificationUnread
+                val conversations = messagingState.conversations.data
+                val hasUnreadChats = remember(conversations) { conversations.orEmpty().any { it.unreadCount > 0 } }
                 val notificationBell: @androidx.compose.runtime.Composable () -> Unit = {
-                    NotificationBell(messagingState.notificationUnread, notificationPanel.value, showNotifications,
+                    NotificationBell(notificationUnread, notificationPanel.value, showNotifications,
                         Modifier.onGloballyPositioned { coordinates ->
                             val bounds = coordinates.boundsInWindow()
                             notificationAnchor.value = IntRect(bounds.left.roundToInt(), bounds.top.roundToInt(), bounds.right.roundToInt(), bounds.bottom.roundToInt())
@@ -230,7 +296,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                val foundationVisible = !directSession.visible && !(meetingVisible && !callMinimized.value) && !recordingsState.visible &&
+                val foundationVisible = !directSession.visible && !(meetingVisible && !callMinimized.value) && !recordingsVisible &&
                     state.screen == FoundationScreen.WORKSPACE && state.repository.session?.user != null && state.repository.session?.guestMeeting == null
                 LaunchedEffect(requestedInbox, foundationVisible, notificationScope) {
                     if (requestedInbox && foundationVisible) {
@@ -241,7 +307,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val personalBannerVisible = directSession.active && directSession.minimized &&
-                    (activeWorkspace.value != WorkspaceTab.MESSAGES || messagingState.selectedId != directSession.call?.conversationId || recordingsState.visible)
+                    (activeWorkspace.value != WorkspaceTab.MESSAGES || messagingState.selectedId != directSession.call?.conversationId || recordingsVisible)
                 LaunchedEffect(authIdentity) {
                     if (lastIdentity.value != authIdentity && callState.visible) meetSpace.callEngine.leave(updateMembership = false)
                     if (lastIdentity.value != authIdentity) meetSpace.messagingNotifications.clear()
@@ -278,14 +344,22 @@ class MainActivity : ComponentActivity() {
                         callMinimized.value = true
                         workspaceRequest.value = tab
                     })
-                else if (recordingsState.visible) RecordingsHost(recordingsModel, recordingsState, recordingPlayback, onWorkspaceTab = { recordingsModel.close(); workspaceRequest.value = it }, profileLabel = state.repository.session?.user?.displayLabel.orEmpty(), profileUser = state.repository.session?.user)
+                else if (recordingsVisible) RecordingsHost(recordingsModel, onWorkspaceTab = { recordingsModel.close(); workspaceRequest.value = it }, profileLabel = state.repository.session?.user?.displayLabel.orEmpty(), profileUser = state.repository.session?.user)
                 else if (state.repository.session?.guestMeeting != null) GuestMeetingLobby(state,
                     join = { state.repository.session?.guestMeeting?.let(meetSpace.callEngine::prepare) }, refresh = model::refreshGuest, leave = model::logout)
                 else foundationHolder.SaveableStateProvider("foundation") { FoundationUi(
                     state = state,
-                    onConnect = { recordingsModel.close(); meetingsModel.suspendWork(); messagingModel.suspendWork(); model.connect(it) },
-                    onSelectProfile = { recordingsModel.close(); meetingsModel.suspendWork(); messagingModel.suspendWork(); model.selectProfile(it) },
-                    onRemoveProfile = { recordingsModel.close(); meetingsModel.suspendWork(); messagingModel.suspendWork(); model.removeProfile(it) },
+                    onConnect = { origin -> changeAccount {
+                        recordingsModel.close(); meetingsModel.suspendWork(); messagingModel.suspendWork(); model.connect(origin)
+                    } },
+                    onSelectProfile = { id -> changeAccount {
+                        recordingsModel.close(); meetingsModel.suspendWork(); messagingModel.suspendWork(); model.selectProfile(id)
+                    } },
+                    onRemoveProfile = { id ->
+                        if (id == repository.state.value.selectedProfileId) changeAccount {
+                            recordingsModel.close(); meetingsModel.suspendWork(); messagingModel.suspendWork(); model.removeProfile(id)
+                        } else model.removeProfile(id)
+                    },
                     onLogin = { email, password -> recordingsModel.close(); meetingsModel.suspendWork(); messagingModel.suspendWork(); model.login(email, password) },
                     onRegister = model::register, onGuest = model::joinGuest,
                     onLogout = { recordingsModel.close(); meetingsModel.suspendWork(); messagingModel.suspendWork(); meetSpace.messagingNotifications.clear(); model.logout() },
@@ -293,9 +367,9 @@ class MainActivity : ComponentActivity() {
                     onNavigate = model::navigate,
                     onClearMessage = model::clearMessage,
                     onNotifications = showNotifications,
-                    unreadCount = messagingState.notificationUnread.coerceIn(0, 99).toInt(),
+                    unreadCount = notificationUnread.coerceIn(0, 99).toInt(),
                     messageThreadOpen = messagingState.selectedId != null,
-                    hasUnreadChats = messagingState.conversations.data.orEmpty().any { it.unreadCount > 0 },
+                    hasUnreadChats = hasUnreadChats,
                     requestedWorkspaceTab = workspaceRequest.value,
                     consumeWorkspaceTab = { workspaceRequest.value = null },
                     onCallsSearch = { callsSearchVisible.value = !callsSearchVisible.value },
@@ -306,7 +380,8 @@ class MainActivity : ComponentActivity() {
                                 if (tab != WorkspaceTab.PROFILE) profileSectionRequest.value = null
                                 if (tab == com.meetspace.app.ui.WorkspaceTab.HOME) {
                                     messagingModel.activate()
-                                    if (messagingState.selectedFolderId != null) messagingModel.filter(messagingState.filter)
+                                    val current = messagingModel.state.value
+                                    if (current.selectedFolderId != null) messagingModel.filter(current.filter)
                                 }
                             }
                             DisposableEffect(tab) {
@@ -327,20 +402,15 @@ class MainActivity : ComponentActivity() {
                                 consumeWorkspaceRequest = { newChatRequested.value = false; foldersRequested.value = false },
                                 )
                             else if (tab == com.meetspace.app.ui.WorkspaceTab.PROFILE) SettingsHost(pushState, notificationScope = notificationDeliveryIdentity, content = { settings, settingsActions ->
-                                val changeAccount: (() -> Unit) -> Unit = { action ->
-                                    when {
-                                        directSession.active -> directCalls.message("Сначала завершите личный звонок, чтобы изменить аккаунт.")
-                                        callState.visible -> meetSpace.callEngine.message("Сначала завершите встречу, чтобы изменить аккаунт.")
-                                        else -> action()
-                                    }
-                                }
                                 ProfileWorkspace(state.repository, meetingsState, meetingsModel.actions, settings, settingsActions,
                                     busy = state.busy, onTheme = model::theme,
                                     onLogout = { recordingsModel.close(); meetingsModel.suspendWork(); messagingModel.suspendWork(); meetSpace.messagingNotifications.clear(); model.logout() },
                                     onServers = { model.navigate(FoundationScreen.CONNECT) },
                                     onFolders = { foldersRequested.value = true; onTab(com.meetspace.app.ui.WorkspaceTab.MESSAGES) },
                                     messaging = messagingState, messagingActions = messagingModel.actions,
-                                    onServerAddress = { origin -> recordingsModel.close(); meetingsModel.suspendWork(); messagingModel.suspendWork(); model.connect(origin) },
+                                    onServerAddress = { origin -> changeAccount {
+                                        recordingsModel.close(); meetingsModel.suspendWork(); messagingModel.suspendWork(); model.connect(origin)
+                                    } },
                                     onSelectAccount = { id -> changeAccount { model.selectProfile(id) } },
                                     initialSection = profileSectionRequest.value ?: state.accountSection, registeredAccountEmail = state.accountCreatedEmail,
                                     onManagePush = { legacyNotificationSettings.value = true; workspaceRequest.value = WorkspaceTab.MESSAGES },
@@ -373,6 +443,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     installerContent = {
+                        val installState = installerModel.state.collectAsStateWithLifecycle().value
                         if (installState.active) InstallerUi(
                             state = installState,
                             onImportKey = { uri -> installerModel.importKey { contentResolver.openInputStream(uri) } },
@@ -383,25 +454,28 @@ class MainActivity : ComponentActivity() {
                             onEditOptions = installerModel::editOptions,
                             onConnect = { origin -> installerModel.detach(); sshModel.reset(); model.navigate(FoundationScreen.CONNECT); model.connect(origin) },
                             onCreateAccount = { origin -> installerModel.detach(); sshModel.reset(); model.navigate(FoundationScreen.CONNECT); model.connectForRegistration(origin) },
-                        ) else SshWizardUi(
-                            state = sshState,
-                            onProbe = sshModel::probe,
-                            onConfirmTrust = sshModel::confirmTrust,
-                            onForgetTrust = sshModel::forgetTrust,
-                            onImportKey = { uri -> sshModel.importPrivateKey { contentResolver.openInputStream(uri) } },
-                            onClearKey = sshModel::clearImportedKey,
-                            onPasswordPreflight = sshModel::preflightPassword,
-                            onKeyPreflight = sshModel::preflightKey,
-                            onReuseAccess = sshModel::retryPreflight,
-                            onCancel = sshModel::cancelOperation,
-                            onBack = sshModel::back,
-                            onExit = { sshModel.reset(); model.navigate(FoundationScreen.WELCOME) },
-                            onClearMessage = sshModel::clearMessage,
-                            onInstall = if (installState.pending != null) null else sshState.request?.let { request -> {
-                                installerModel.start(request.endpoint, request.domain, sshModel.takeInstallationAccess())
-                            } },
-                            onReconnectInstall = if (installState.pending != null) installerModel::reconnect else null,
-                        )
+                        ) else {
+                            val sshState = sshModel.state.collectAsStateWithLifecycle().value
+                            SshWizardUi(
+                                state = sshState,
+                                onProbe = sshModel::probe,
+                                onConfirmTrust = sshModel::confirmTrust,
+                                onForgetTrust = sshModel::forgetTrust,
+                                onImportKey = { uri -> sshModel.importPrivateKey { contentResolver.openInputStream(uri) } },
+                                onClearKey = sshModel::clearImportedKey,
+                                onPasswordPreflight = sshModel::preflightPassword,
+                                onKeyPreflight = sshModel::preflightKey,
+                                onReuseAccess = sshModel::retryPreflight,
+                                onCancel = sshModel::cancelOperation,
+                                onBack = sshModel::back,
+                                onExit = { sshModel.reset(); model.navigate(FoundationScreen.WELCOME) },
+                                onClearMessage = sshModel::clearMessage,
+                                onInstall = if (installState.pending != null) null else sshState.request?.let { request -> {
+                                    installerModel.start(request.endpoint, request.domain, sshModel.takeInstallationAccess())
+                                } },
+                                onReconnectInstall = if (installState.pending != null) installerModel::reconnect else null,
+                            )
+                        }
                     },
                 ) }
                 }
@@ -416,6 +490,13 @@ class MainActivity : ComponentActivity() {
                         }, anchorBounds = notificationAnchor.value,
                         meetingTitles = (meetingsState.list.data?.items.orEmpty() + meetingsState.upcoming.data?.items.orEmpty() +
                             meetingsState.active.data?.items.orEmpty() + listOfNotNull(meetingsState.detail.data)).associate { it.id to it.title })
+                }
+                accountChangeMessage.value?.let { message ->
+                    AlertDialog(
+                        onDismissRequest = { accountChangeMessage.value = null },
+                        title = { Text("Настройки аккаунта") }, text = { Text(message) },
+                        confirmButton = { TextButton(onClick = { accountChangeMessage.value = null }) { Text("Понятно") } },
+                    )
                 }
                 if (!directSession.visible && directSession.error != null) AlertDialog(onDismissRequest = directCalls::clearMessage,
                     title = { Text("Личный звонок") }, text = { Text(directSession.error) },

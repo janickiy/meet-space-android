@@ -6,9 +6,14 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.*
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import com.meetspace.core.media.CallEngine
+import com.meetspace.core.media.CallPhase
+import com.meetspace.core.media.CallState
 import com.meetspace.core.model.ThemeMode
 import java.io.File
+import java.net.URI
 import java.util.Properties
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -71,6 +76,43 @@ class LiveAuthTest {
             assertNull(application.repository.state.value.session)
         }
         File(context.filesDir, "live-auth.properties").delete()
+    }
+
+    @Test fun changingServerFromProfileKeepsMinimizedMeetingOpen() {
+        val origin = URI(input().getProperty("server"))
+        assumeTrue("Requires the disposable loopback HTTPS fixture",
+            origin.host in setOf("10.0.2.2", "127.0.0.1", "localhost"))
+        val unusedOrigin = URI("https", null, origin.host, 1, null, null, null).toString()
+        val engine = application.callEngine
+        // Drive the real Activity routes while leaving the media transport and devices idle.
+        val field = CallEngine::class.java.getDeclaredField("mutable").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val media = field.get(engine) as MutableStateFlow<CallState>
+        ActivityScenario.launch(MainActivity::class.java).use {
+            waitFor("workspace")
+            try {
+                compose.runOnIdle {
+                    media.value = CallState(phase = CallPhase.CONNECTED, conferenceId = "audit-meeting",
+                        title = "Тестовая встреча")
+                }
+                waitFor("call-back-to-meetings")
+                compose.onNodeWithTag("call-back-to-meetings").performClick()
+                waitFor("return-to-active-call")
+                compose.onNodeWithTag("tab-profile").performClick()
+                compose.onNodeWithTag("profile-server").performScrollTo().performClick()
+                val address = compose.onNodeWithTag("account-server-address")
+                address.performScrollTo().performTextReplacement(unusedOrigin)
+                androidx.test.espresso.Espresso.closeSoftKeyboard()
+                compose.onNodeWithTag("account-save-connection").performScrollTo().assertIsEnabled().performClick()
+                compose.onNodeWithText("Сначала завершите встречу, чтобы изменить аккаунт.").assertIsDisplayed()
+                compose.onNodeWithText("Понятно").performClick()
+                compose.onNodeWithTag("return-to-active-call").assertIsDisplayed()
+                assertEquals(origin.toString(), application.repository.state.value.selectedProfile?.origin)
+                assertEquals(CallPhase.CONNECTED, engine.state.value.phase)
+            } finally {
+                engine.leave(updateMembership = false)
+            }
+        }
     }
 
     @Test fun connectLoginAndRotate() {

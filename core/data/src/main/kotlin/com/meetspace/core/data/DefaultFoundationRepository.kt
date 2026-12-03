@@ -11,29 +11,18 @@ import com.meetspace.core.data.MessagingApi.Companion.item
 import com.meetspace.core.data.MessagingApi.Companion.id
 import com.meetspace.core.data.MessagingApi.Companion.bool
 import com.meetspace.core.data.MessagingApi.Companion.text
-import com.meetspace.core.model.AccountSession
-import com.meetspace.core.model.AppFailure
-import com.meetspace.core.model.FailureKind
-import com.meetspace.core.model.LogoutResult
-import com.meetspace.core.model.RepositoryState
-import com.meetspace.core.model.ServerProfile
-import com.meetspace.core.model.ThemeMode
-import com.meetspace.core.model.Meeting
-import com.meetspace.core.model.MeetingHistory
-import com.meetspace.core.model.MeetingInput
-import com.meetspace.core.model.MeetingPage
-import com.meetspace.core.model.MeetingParticipant
-import com.meetspace.core.model.MeetingTransition
-import com.meetspace.core.model.MeetingsQuery
-import com.meetspace.core.model.User
 import java.time.Instant
 import java.io.IOException
-import java.net.SocketTimeoutException
+import java.io.InterruptedIOException
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -50,14 +39,16 @@ internal class DefaultFoundationRepository(
     private val mutableState = MutableStateFlow(RepositoryState())
     override val state = mutableState.asStateFlow()
     private var initialized = false
-    private var active: AuthContext? = null
+    @Volatile private var active: AuthContext? = null
     private val meetingsApi = MeetingsApi(api)
-    private var call: ScopedCallSignaling? = null
+    // The repository lives for the whole process. A channel can close on an OkHttp thread
+    // before registration or after a replacement has already been installed.
+    private val call = AtomicReference<ScopedCallSignaling?>()
 
     private val messagingApi = MessagingApi(api)
-    private val directCallsApi = DirectCallsApi(api)
-    private val meetingChatApi = MeetingChatApi(api)
-    private var userEvents: ScopedUserEvents? = null
+    private val directCallsApi = DirectCallsApi(messagingApi)
+    private val meetingChatApi = MeetingChatApi(api, messagingApi)
+    private val userEvents = AtomicReference<ScopedUserEvents?>()
     private val recordingsApi = RecordingsApi(api)
     private val recordingLeases = linkedSetOf<ScopedRecordingAccess>()
 
@@ -103,10 +94,12 @@ internal class DefaultFoundationRepository(
     }
     override suspend fun deleteRecording(conferenceId: String, recordingId: String) { meetingOperation(false) {
         recordingsApi.delete(it.scope.origin, it.token, conferenceId, recordingId)
-        // Revoke active file leases after confirmed deletion.
-        synchronized(recordingLeases) { recordingLeases.toList() }.forEach { it.close() }
+        val deletedLeases = synchronized(recordingLeases) {
+            recordingLeases.filter { lease -> lease.conferenceId == conferenceId && lease.recordingId == recordingId }
+        }
+        deletedLeases.forEach { it.close() }
     } }
-    override suspend fun recordingAccess(conferenceId: String, recordingId: String, fileId: String): RecordingAccess = meetingOperation(true) {
+    override suspend fun recordingAccess(conferenceId: String, recordingId: String, fileId: String): RecordingAccess = sessionOperation(true) {
         RecordingsApi.fileId(fileId)
         val card = recordingsApi.read(it.scope.origin, it.token, conferenceId, recordingId)
         val file = card.recording.files.firstOrNull { item -> item.id == fileId && item.available }
@@ -114,7 +107,7 @@ internal class DefaultFoundationRepository(
         if (card.recording.status !in setOf("ready", "partial_ready") || file == null || url == null) {
             throw AppFailure(FailureKind.NOT_FOUND, "Файл записи пока недоступен.")
         }
-        val lease = ScopedRecordingAccess(file, url, api.recordingClient()) { ended ->
+        val lease = ScopedRecordingAccess(conferenceId, recordingId, file, url, api.recordingClient()) { ended ->
             synchronized(recordingLeases) { recordingLeases.remove(ended) }
         }
         val old = synchronized(recordingLeases) {
@@ -211,11 +204,7 @@ internal class DefaultFoundationRepository(
         messagingApi.request(it.scope.origin, it.token, path(id) + if (hide) "hide" else "clear-history", "POST")
     } }
     override suspend fun sendMessage(id: String, input: ChatMessageInput) = meetingOperation(false) {
-        if (input.attachmentIds.size > 5 || input.attachmentIds.distinct().size != input.attachmentIds.size) input()
-        input.attachmentIds.forEach(::inputId)
-        val body = fields("clientRequestId" to inputId(input.clientRequestId),
-            "text" to inputText(input.text, 4000, input.attachmentIds.isEmpty(), multiline = true),
-            "replyTo" to input.replyTo?.let(::inputId), "attachmentIds" to input.attachmentIds)
+        val body = MessagingApi.messagePayload(input)
         messagingApi.mutateMessage(it.scope.origin, it.token, id, null, "POST", body).also { result ->
             if (result.clientRequestId != input.clientRequestId || result.senderId != it.scope.accountId) throw InvalidContract()
         }
@@ -282,12 +271,15 @@ internal class DefaultFoundationRepository(
     override suspend fun revokePushDevice(id: String) { meetingOperation(false) {
         messagingApi.request(it.scope.origin, it.token, listOf("notifications", "devices", inputId(id)), "DELETE")
     } }
-    override suspend fun openUserEvents(): UserEvents = meetingOperation(true) {
+    override suspend fun openUserEvents(): UserEvents = sessionOperation(true) {
         val response = messagingApi.request(it.scope.origin, it.token, listOf("ws-ticket"), "POST")
         val ticket = response.text("ticket", 43)
         if (!ticket.matches(Regex("[A-Za-z0-9_-]{43}"))) throw InvalidContract()
-        userEvents?.close()
-        ScopedUserEvents(api, it.scope.origin, ticket).also { events -> userEvents = events }
+        userEvents.getAndSet(null)?.close()
+        ScopedUserEvents(api, it.scope.origin, ticket).also { events ->
+            userEvents.set(events)
+            events.onClosed { userEvents.compareAndSet(events, null) }
+        }
     }
     private fun validateMembers(ids: List<String>) {
         if (ids.size > 100 || ids.distinct().size != ids.size) input()
@@ -314,16 +306,14 @@ internal class DefaultFoundationRepository(
 
     override suspend fun openCall(conferenceId: String): CallSignaling = openScopedCall(conferenceId, null)
     override suspend fun openDirectCall(conferenceId: String, clientId: String): CallSignaling = openScopedCall(conferenceId, inputId(clientId))
-    private suspend fun openScopedCall(conferenceId: String, clientId: String?): CallSignaling = meetingOperation(readOnly = true) { context ->
+    private suspend fun openScopedCall(conferenceId: String, clientId: String?): CallSignaling = sessionOperation(readOnly = true) { context ->
         if (runCatching { UUID.fromString(conferenceId).toString() }.getOrNull() != conferenceId) throw InvalidContract()
         val configuration = api.authenticatedRequest(context.scope.origin, listOf("webrtc", "config"), context.token)
-        val response = wireJson.parseToJsonElement(api.authenticatedRequest(context.scope.origin,
-            listOf("conferences", conferenceId, "ws-ticket"), context.token, method = "POST",
-            payload = clientId?.let { fields("clientId" to it).toString() }))
-        val ticket = (response as? kotlinx.serialization.json.JsonObject)?.get("ticket")
-            ?.let { it as? kotlinx.serialization.json.JsonPrimitive }?.content ?: throw InvalidContract()
-        if (ticket.isBlank() || ticket.length > 4096 || ticket.any { it.isWhitespace() || it.isISOControl() }) throw InvalidContract()
-        call?.close()
+        val response = messagingApi.request(context.scope.origin, context.token,
+            listOf("conferences", conferenceId, "ws-ticket"), "POST", clientId?.let { fields("clientId" to it) })
+        val ticket = response.text("ticket", 4096)
+        if (ticket.isBlank() || ticket.any { it.isWhitespace() || it.isISOControl() }) throw InvalidContract()
+        call.getAndSet(null)?.close()
         ScopedCallSignaling(configuration, api, context.scope.origin, conferenceId, ticket) { connection, sequence, mic, camera, screen ->
             meetingOperation(readOnly = false) { current ->
                 if (current !== context) throw AppFailure(FailureKind.SESSION_EXPIRED, "Учётная запись изменилась.")
@@ -332,7 +322,10 @@ internal class DefaultFoundationRepository(
                     current.token, method = "PUT", payload = "{\"connectionId\":\"$connection\",\"sequence\":$sequence,\"microphoneEnabled\":$mic,\"cameraEnabled\":$camera,\"screenSharing\":$screen}")
                 Unit
             }
-        }.also { call = it }
+        }.also { session ->
+            call.set(session)
+            session.messages.invokeOnClose { call.compareAndSet(session, null) }
+        }
     }
 
     override suspend fun timeline(query: MeetingsQuery): MeetingPage = meetingOperation(readOnly = true) {
@@ -443,8 +436,25 @@ internal class DefaultFoundationRepository(
         return updatedUser
     }
 
-    /** Serialised with login/switch/logout, so requests cannot cross an account or origin change. */
-    private suspend fun <T> meetingOperation(readOnly: Boolean, block: suspend (AuthContext) -> T): T = mutex.withLock {
+    // Capture the owner before waiting. A login may replace it even on the same server/account.
+    private suspend fun <T> withCurrentIdentity(block: suspend () -> T): T {
+        val expected = active
+        val profileId = state.value.selectedProfileId
+        return mutex.withLock {
+            currentCoroutineContext().ensureActive()
+            if (expected !== active || profileId != state.value.selectedProfileId) {
+                throw AppFailure(FailureKind.CONFLICT, "Профиль изменился. Повторите действие в нужном аккаунте.")
+            }
+            block()
+        }
+    }
+
+    // Keep JSON mapping and attachment checksums off the caller's UI thread. Resource factories
+    // use sessionOperation directly so a dispatcher hop cannot discard a newly opened channel or lease.
+    private suspend fun <T> meetingOperation(readOnly: Boolean, block: suspend (AuthContext) -> T): T =
+        sessionOperation(readOnly) { context -> withContext(Dispatchers.Default) { block(context) } }
+
+    private suspend fun <T> sessionOperation(readOnly: Boolean, block: suspend (AuthContext) -> T): T = withCurrentIdentity {
         protectMeeting(readOnly) {
             val context = active ?: throw AppFailure(FailureKind.SESSION_EXPIRED, "Войдите в учётную запись MeetSpace.")
             if (state.value.selectedProfile?.origin != context.scope.origin ||
@@ -453,44 +463,49 @@ internal class DefaultFoundationRepository(
                 block(context)
             } catch (failure: HttpFailure) {
                 if (failure.statusCode != 401) throw failure
-                if (context.jar.stored() == null) {
-                    expire(context)
-                    throw failure
-                }
-                try {
-                    val fresh = api.refresh(context.scope.origin, context.jar)
-                    if (fresh.user.id != context.scope.accountId) throw InvalidContract()
-                    val cookie = context.jar.stored() ?: throw InvalidContract()
-                    credentials.write(context.scope, cookie)
-                    context.token = fresh.token
-                } catch (refreshFailure: HttpFailure) {
-                    if (refreshFailure.statusCode == 401) expire(context)
-                    throw refreshFailure
-                } catch (invalid: InvalidContract) {
-                    expire(context)
-                    throw invalid
-                }
+                refreshActive(context)
                 if (!readOnly) throw AppFailure(FailureKind.CONFLICT, "Сессия обновлена. Повторите действие.")
                 try {
                     block(context)
                 } catch (retryFailure: HttpFailure) {
-                    if (retryFailure.statusCode == 401) expire(context)
+                    if (retryFailure.statusCode == 401) expire(context.scope)
                     throw retryFailure
                 }
             }
         }
     }
 
-    private suspend fun expire(context: AuthContext) = withContext(NonCancellable) {
+    private suspend fun refreshActive(context: AuthContext) {
+        try {
+            if (context.jar.stored() == null) throw HttpFailure(401)
+            val fresh = api.refresh(context.scope.origin, context.jar)
+            if (fresh.user.id != context.scope.accountId) throw InvalidContract()
+            val cookie = context.jar.stored() ?: throw InvalidContract()
+            // The server already rotated the session. Only finish the local commit on cancellation.
+            withContext(NonCancellable) {
+                credentials.write(context.scope, cookie)
+                context.token = fresh.token
+            }
+            currentCoroutineContext().ensureActive()
+        } catch (failure: HttpFailure) {
+            if (failure.statusCode == 401) expire(context.scope)
+            throw failure
+        } catch (invalid: InvalidContract) {
+            expire(context.scope)
+            throw invalid
+        }
+    }
+
+    private suspend fun expire(scope: SessionScope) = withContext(NonCancellable) {
         clearMemory()
         val cleared = state.value.copy(profiles = state.value.profiles.map {
-                if (it.origin == context.scope.origin && it.accountId == context.scope.accountId)
+                if (it.origin == scope.origin && it.accountId == scope.accountId)
                 it.copy(accountId = null, accountEmail = null, accountName = null) else it
         })
         mutableState.value = cleared
         var cleanupFailed = false
         try { persist(cleared) } catch (_: Exception) { cleanupFailed = true }
-        try { credentials.delete(context.scope) } catch (_: Exception) { cleanupFailed = true }
+        try { credentials.delete(scope) } catch (_: Exception) { cleanupFailed = true }
         if (cleanupFailed) throw storageFailure()
     }
 
@@ -550,15 +565,16 @@ internal class DefaultFoundationRepository(
             }
             val version = api.version(origin)
             val created = displayName?.let { protect(isRegistration = true) {
-                api.register(origin, it.trim(), address, password).also { user -> if (user.email != address) throw InvalidContract() }
+                api.register(origin, it.trim(), address, password).also { result ->
+                    if (result.user.email != address) throw InvalidContract()
+                }
             } }
             val profile = ServerProfile(UUID.randomUUID().toString(), origin)
-            try {
-                val user = protect(isLogin = true) { signIn(profile, address, password, created?.id, version) }
+            if (created != null) {
+                completeRegistration(profile, address, password, created, version)
+            } else {
+                val user = protect(isLogin = true) { signIn(profile, address, password, version = version) }
                 RegistrationResult(user, signedIn = true)
-            } catch (failure: AppFailure) {
-                if (created == null) throw failure
-                RegistrationResult(created, signedIn = false, signInFailure = failure.message)
             }
         }
     }
@@ -591,7 +607,7 @@ internal class DefaultFoundationRepository(
     }
 
     /** Permanently deletes the signed-in account on the server, then removes its local session. */
-    override suspend fun deleteAccount(password: String) = mutex.withLock {
+    override suspend fun deleteAccount(password: String) = withCurrentIdentity {
         protect {
             loadSettings()
             if (password.isEmpty() || password.length > 1024) throw AppFailure(
@@ -603,19 +619,7 @@ internal class DefaultFoundationRepository(
                 api.deleteAccount(profile.origin, context.token, context.jar, password)
             } catch (failure: HttpFailure) {
                 if (failure.statusCode == 401) {
-                    if (context.jar.stored() == null) { expire(context); throw failure }
-                    try {
-                        val fresh = api.refresh(context.scope.origin, context.jar)
-                        if (fresh.user.id != context.scope.accountId) throw InvalidContract()
-                        credentials.write(context.scope, context.jar.stored() ?: throw InvalidContract())
-                        context.token = fresh.token
-                    } catch (refreshFailure: HttpFailure) {
-                        if (refreshFailure.statusCode == 401) expire(context)
-                        throw refreshFailure
-                    } catch (invalid: InvalidContract) {
-                        expire(context)
-                        throw invalid
-                    }
+                    refreshActive(context)
                     // Never retry a destructive request automatically.
                     throw AppFailure(FailureKind.CONFLICT, "Сессия обновлена. Подтвердите удаление ещё раз.")
                 }
@@ -647,7 +651,7 @@ internal class DefaultFoundationRepository(
         }
     }
 
-    override suspend fun joinGuest(invitation: String, displayName: String): Unit = mutex.withLock {
+    override suspend fun joinGuest(invitation: String, displayName: String): Unit = withCurrentIdentity {
         protect {
             loadSettings()
             if (state.value.session != null) throw AppFailure(FailureKind.CONFLICT, "Для входа гостем выйдите из аккаунта.")
@@ -679,7 +683,7 @@ internal class DefaultFoundationRepository(
         }
     }
 
-    override suspend fun login(email: String, password: String) = mutex.withLock {
+    override suspend fun login(email: String, password: String) = withCurrentIdentity {
         protect(isLogin = true) {
             loadSettings()
             val profile = selected()
@@ -697,7 +701,7 @@ internal class DefaultFoundationRepository(
         }
     }
 
-    override suspend fun register(displayName: String, email: String, password: String): RegistrationResult = mutex.withLock {
+    override suspend fun register(displayName: String, email: String, password: String): RegistrationResult = withCurrentIdentity {
         protect {
             loadSettings()
             val profile = selected()
@@ -710,18 +714,28 @@ internal class DefaultFoundationRepository(
                 throw AppFailure(FailureKind.VALIDATION, it.message)
             }
             if (state.value.version == null) mutableState.value = state.value.copy(version = api.version(profile.origin))
-            val user = protect(isRegistration = true) {
+            val created = protect(isRegistration = true) {
                 api.register(profile.origin, displayName.trim(), address, password).also {
-                    if (it.email != address) throw InvalidContract()
+                    if (it.user.email != address) throw InvalidContract()
                 }
             }
-            try {
-                protect(isLogin = true) { signIn(profile, address, password, expectedUserId = user.id) }
-                RegistrationResult(user, signedIn = true)
-            } catch (failure: AppFailure) {
-                // POST /register already succeeded. Never ask the user to create that account again.
-                RegistrationResult(user, signedIn = false, signInFailure = failure.message)
+            completeRegistration(profile, address, password, created)
+        }
+    }
+
+    private suspend fun completeRegistration(profile: ServerProfile, address: String, password: String,
+        created: CreatedAccount, version: ServerVersion? = null): RegistrationResult {
+        if (created.emailVerificationRequired) {
+            return RegistrationResult(created.user, signedIn = false, emailVerificationRequired = true)
+        }
+        return try {
+            val user = protect(isLogin = true) {
+                signIn(profile, address, password, expectedUserId = created.user.id, version = version)
             }
+            RegistrationResult(user, signedIn = true)
+        } catch (failure: AppFailure) {
+            // Account creation already succeeded. The user can retry sign-in separately.
+            RegistrationResult(created.user, signedIn = false, signInFailure = failure.message)
         }
     }
 
@@ -748,15 +762,13 @@ internal class DefaultFoundationRepository(
                     persist(state.value.copy(
                         profiles = otherProfiles + updatedProfile, selectedProfileId = profile.id, version = version ?: state.value.version,
                         session = AccountSession(user, capabilities, stored != null),
-                    ))
+                    ), activate = candidate)
                 } catch (failure: Exception) {
                     try {
                         if (previousCredential != null) credentials.write(candidate.scope, previousCredential) else credentials.delete(candidate.scope)
                     } catch (_: Exception) { throw storageFailure() }
                     throw failure
                 }
-                clearMemory(clearSessionState = false)
-                active = candidate
                 profile.scope()?.takeIf { it != candidate.scope }?.let { credentials.delete(it) }
             }
             return user
@@ -774,7 +786,7 @@ internal class DefaultFoundationRepository(
         }
     }
 
-    override suspend fun logout(): LogoutResult = mutex.withLock {
+    override suspend fun logout(): LogoutResult = withCurrentIdentity {
         protect {
             loadSettings()
             val profile = state.value.selectedProfile ?: return@protect LogoutResult(remoteConfirmed = false)
@@ -783,9 +795,13 @@ internal class DefaultFoundationRepository(
             var confirmed = false
             try {
                 val stored = if (context == null && scope != null) credentials.read(scope) else null
-                val jar = context?.jar ?: SessionCookieJar(profile.origin, stored)
                 if (context != null || stored != null) {
-                    api.logout(profile.origin, context?.token, jar)
+                    val jar = context?.jar ?: SessionCookieJar(profile.origin, stored)
+                    try {
+                        api.logout(profile.origin, context?.token, jar)
+                    } finally {
+                        jar.clear()
+                    }
                     confirmed = true
                 }
             } catch (cancelled: CancellationException) {
@@ -828,29 +844,28 @@ internal class DefaultFoundationRepository(
             val signedIn = api.refresh(profile.origin, jar)
             if (signedIn.user.id != scope.accountId) throw InvalidContract()
             // Preserve a rotated cookie even if a later discovery GET fails.
-            jar.stored()?.let { credentials.write(scope, it) }
+            val rotated = jar.stored() ?: throw InvalidContract()
+            withContext(NonCancellable) { credentials.write(scope, rotated) }
+            currentCoroutineContext().ensureActive()
             val candidate = AuthContext(scope, signedIn.token, jar, refreshed = true)
             val user = authenticatedGet(candidate) { api.me(profile.origin, candidate.token, jar) }
             if (user.id != scope.accountId) throw InvalidContract()
             val capabilities = authenticatedGet(candidate) { api.capabilities(profile.origin, candidate.token, jar) }
             val fresh = jar.stored() ?: throw InvalidContract()
-            credentials.write(scope, fresh)
+            if (fresh != rotated) credentials.write(scope, fresh)
             persist(state.value.copy(
                 profiles = state.value.profiles.map { if (it.id == profile.id) it.copy(accountEmail = user.email, accountName = user.displayLabel) else it },
                 session = AccountSession(user, capabilities, supportsPersistentSession = true),
-            ))
-            active = candidate
+            ), activate = candidate)
         } catch (error: HttpFailure) {
-            if (error.statusCode == 401) {
-                credentials.delete(scope)
-                jar.clear()
-            }
+            if (error.statusCode == 401) expire(scope)
             throw error
         } catch (error: InvalidContract) {
             // A refresh returning another account must not be reused on subsequent starts.
-            credentials.delete(scope)
-            jar.clear()
+            expire(scope)
             throw error
+        } finally {
+            if (active?.jar !== jar) jar.clear()
         }
     }
 
@@ -881,8 +896,13 @@ internal class DefaultFoundationRepository(
         initialized = true
     }
 
-    private suspend fun persist(next: RepositoryState) {
+    private suspend fun persist(next: RepositoryState, activate: AuthContext? = null) {
         preferences.write(PersistedSettings(next.profiles, next.selectedProfileId, next.theme))
+        // A StateFlow collector may immediately submit work for the newly published session.
+        if (activate != null) {
+            clearMemory(clearSessionState = false)
+            active = activate
+        }
         mutableState.value = next
     }
 
@@ -894,10 +914,8 @@ internal class DefaultFoundationRepository(
     private fun clearMemory(clearSessionState: Boolean = true) {
         val leases = synchronized(recordingLeases) { recordingLeases.toList().also { recordingLeases.clear() } }
         leases.forEach { it.close() }
-        call?.close()
-        call = null
-        userEvents?.close()
-        userEvents = null
+        call.getAndSet(null)?.close()
+        userEvents.getAndSet(null)?.close()
         active?.token = ""
         active?.jar?.clear()
         active = null
@@ -922,7 +940,7 @@ internal class DefaultFoundationRepository(
         }
     } catch (_: SSLException) {
         throw AppFailure(FailureKind.TLS, "Не удалось подтвердить защищённое соединение. Проверьте сертификат сервера.")
-    } catch (_: SocketTimeoutException) {
+    } catch (_: InterruptedIOException) {
         throw AppFailure(FailureKind.TIMEOUT, if (isRegistration) "Подтверждение регистрации не получено. Аккаунт мог быть создан — попробуйте войти." else "Сервер не ответил вовремя. Попробуйте ещё раз.")
     } catch (_: IOException) {
         throw AppFailure(FailureKind.NETWORK, if (isRegistration) "Подтверждение регистрации не получено. Проверьте соединение и попробуйте войти." else "Не удалось связаться с сервером. Проверьте адрес и соединение.")

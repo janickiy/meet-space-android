@@ -43,23 +43,25 @@ internal class AndroidSshInstallerRepository(private val context: Context, priva
     }
     private val storageKey = stringPreferencesKey("public_ticket_v1")
 
-    private suspend fun request(endpoint: SshEndpoint, credentials: SshCredentials, action: String, data: JsonObject, expectedHostKey: SshHostKey?, executionBundle: InstallerBundle = bundle): JsonObject = try {
+    private suspend fun request(endpoint: SshEndpoint, credentials: SshCredentials, action: String, data: JsonObject, expectedHostKey: SshHostKey?, executionBundle: InstallerBundle = bundle): JsonObject =
         boundedInstallerRequest(timeoutMillis = if (action == "plan") 180_000 else 60_000) {
             val valid = SshInputValidator.validate(endpoint.host, endpoint.port.toString(), endpoint.user, "example.com").endpoint
             require(valid == endpoint)
             val pin = pins.read(endpoint) ?: throw SshFailure(SshFailureKind.UNTRUSTED_HOST, "Сначала подтвердите ключ SSH-сервера.")
             requireInstallerHostKey(pin, expectedHostKey)
-            val payload = withContext(Dispatchers.IO) { executionBundle.payload(action, data) }
-            try { parseInstallerReply(transport.executeInstaller(endpoint, credentials, pin, payload)) }
-            finally { payload.fill(0) }
+            val payload = executionBundle.payload(action, data)
+            try {
+                currentCoroutineContext().ensureActive()
+                parseInstallerReply(transport.executeInstaller(endpoint, credentials, pin, payload))
+            } finally { payload.fill(0) }
         }
-    } finally { credentials.destroy() }
 
-    override suspend fun plan(endpoint: SshEndpoint, credentials: SshCredentials, options: InstallOptions, expectedHostKey: SshHostKey?): InstallPlan = try {
+    override suspend fun plan(endpoint: SshEndpoint, credentials: SshCredentials, options: InstallOptions, expectedHostKey: SshHostKey?): InstallPlan = installerOperation(credentials) {
         val result = request(endpoint, credentials, "plan", installerPlanRequest(options), expectedHostKey)
         bundles.parse(result, allowHistorical = result.optional("existingJobId") != null)
-    } finally { credentials.destroy() }
-    override suspend fun apply(ticket: InstallTicket, credentials: SshCredentials, dockerConsent: Boolean, acmeConsent: Boolean, expectedHostKey: SshHostKey?, smtpPassword: ByteArray?, adminPassword: ByteArray?): InstallStatus = try {
+    }
+
+    override suspend fun apply(ticket: InstallTicket, credentials: SshCredentials, dockerConsent: Boolean, acmeConsent: Boolean, expectedHostKey: SshHostKey?, smtpPassword: ByteArray?, adminPassword: ByteArray?): InstallStatus = installerOperation(credentials, smtpPassword, adminPassword) {
         if (ticket.plan.options.smtp != null) require(smtpPassword != null && smtpPassword.isNotEmpty() && smtpPassword.size <= 4096 && smtpPassword.none { it == 0.toByte() || it == 10.toByte() || it == 13.toByte() })
         if (ticket.plan.options.admin != null) {
             requireNotNull(adminPassword)
@@ -74,15 +76,17 @@ internal class AndroidSshInstallerRepository(private val context: Context, priva
             if (ticket.plan.options.smtp != null) put("smtpPassword", requireNotNull(smtpPassword).toString(Charsets.UTF_8))
             if (ticket.plan.options.admin != null) put("adminPassword", requireNotNull(adminPassword).toString(Charsets.UTF_8))
         }, expectedHostKey, bundles.forPlan(jsonObject(ticket.plan.json), allowHistorical = true)), ticket)
-    } finally { smtpPassword?.fill(0); adminPassword?.fill(0); credentials.destroy() }
-    override suspend fun control(action: String, ticket: InstallTicket, credentials: SshCredentials, expectedHostKey: SshHostKey?): InstallStatus = try {
+    }
+
+    override suspend fun control(action: String, ticket: InstallTicket, credentials: SshCredentials, expectedHostKey: SshHostKey?): InstallStatus = installerOperation(credentials) {
         require(action in setOf("status", "cancel", "resume"))
         parseInstallStatus(request(ticket.endpoint, credentials, action, buildJsonObject {
             put("jobId", ticket.jobId); put("planHash", ticket.planHash)
             if (action == "resume") put("confirmedPlanHash", ticket.planHash)
         }, expectedHostKey, bundles.forPlan(jsonObject(ticket.plan.json), allowHistorical = true)), ticket)
-    } finally { credentials.destroy() }
-    override suspend fun remember(ticket: InstallTicket) {
+    }
+
+    override suspend fun remember(ticket: InstallTicket): Unit = withContext(Dispatchers.IO) {
         require(UUID.fromString(ticket.jobId).toString() == ticket.jobId)
         val raw = buildJsonObject {
             put("host", ticket.endpoint.host); put("port", ticket.endpoint.port); put("user", ticket.endpoint.user)
@@ -90,13 +94,29 @@ internal class AndroidSshInstallerRepository(private val context: Context, priva
         }.toString()
         context.installPreferences.edit { it[storageKey] = raw }
     }
-    override suspend fun pending(): InstallTicket? {
-        val raw = context.installPreferences.data.first()[storageKey] ?: return null
+
+    override suspend fun pending(): InstallTicket? = withContext(Dispatchers.IO) {
+        val raw = context.installPreferences.data.first()[storageKey] ?: return@withContext null
         val data = jsonObject(raw)
         val endpoint = SshInputValidator.validate(data.string("host"), data.string("port"), data.string("user"), "example.com").endpoint
-        return InstallTicket(endpoint, withContext(Dispatchers.IO) { bundles.parse(data.getValue("plan").jsonObject, allowHistorical = true) }, data.string("jobId"))
+        InstallTicket(endpoint, bundles.parse(data.getValue("plan").jsonObject, allowHistorical = true), data.string("jobId"))
     }
     override suspend fun forget() { context.installPreferences.edit { it.remove(storageKey) } }
+}
+
+/** Include lazy asset reads, signature checks and JSON processing in the worker context.
+ * Keep cleanup outside the dispatch boundary, including cancellation before the worker starts. */
+internal suspend fun <T> installerOperation(
+    credentials: SshCredentials,
+    smtpPassword: ByteArray? = null,
+    adminPassword: ByteArray? = null,
+    block: suspend () -> T,
+): T = try {
+    withContext(Dispatchers.IO) { block() }
+} finally {
+    smtpPassword?.fill(0)
+    adminPassword?.fill(0)
+    credentials.destroy()
 }
 
 /** Fresh plans always resolve the latest release; saved plans keep their frozen version on apply/resume. */

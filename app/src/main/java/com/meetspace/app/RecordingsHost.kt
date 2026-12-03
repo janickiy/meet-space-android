@@ -9,20 +9,22 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.meetspace.app.ui.WorkspaceTab
-import com.meetspace.app.ui.RecordingsUiState
 import com.meetspace.app.ui.RecordingsWorkspace
 import com.meetspace.core.model.User
 
 @Composable
-fun RecordingsHost(model: RecordingsViewModel, state: RecordingsUiState, playback: RecordingPlayback?, onWorkspaceTab: ((WorkspaceTab) -> Unit)? = null, profileLabel: String = "", profileUser: User? = null) {
+fun RecordingsHost(model: RecordingsViewModel, onWorkspaceTab: ((WorkspaceTab) -> Unit)? = null, profileLabel: String = "", profileUser: User? = null) {
+    val state by model.state.collectAsStateWithLifecycle()
+    val playback by model.playback.collectAsStateWithLifecycle()
     val resolver = LocalContext.current.applicationContext.contentResolver
     val previewIdentity = model.previewIdentity
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var previewGeneration by remember(model) { mutableIntStateOf(0) }
-    val previews = remember(model, previewIdentity, previewGeneration) {
+    val previews = remember(model, previewIdentity, previewGeneration, lifecycle) {
         RecordingPreviewLoader(model::previewAccess, isCurrent = { previewIdentity != null && previewIdentity == model.previewIdentity })
     }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(previews, lifecycle) {
         var stopped = false
         val observer = LifecycleEventObserver { _, event ->

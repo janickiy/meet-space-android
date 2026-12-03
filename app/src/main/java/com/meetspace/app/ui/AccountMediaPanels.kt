@@ -86,7 +86,9 @@ internal class AccountAudioProbe(private val context: Context) : AutoCloseable {
             recorder = input
             check(input.state == AudioRecord.STATE_INITIALIZED)
             if (android.media.audiofx.NoiseSuppressor.isAvailable()) {
-                noiseEffect = android.media.audiofx.NoiseSuppressor.create(input.audioSessionId)?.also { it.enabled = noiseSuppression }
+                // Keep the effect reachable by stop() if the platform rejects configuration.
+                noiseEffect = android.media.audiofx.NoiseSuppressor.create(input.audioSessionId)
+                noiseEffect?.enabled = noiseSuppression
             }
             if (inputId != null) {
                 val device = context.getSystemService(AudioManager::class.java).getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.id == inputId }
@@ -140,7 +142,7 @@ internal class AccountAudioProbe(private val context: Context) : AutoCloseable {
     }
     fun stop(message: String = "Проверка остановлена.") {
         handler.removeCallbacks(poll)
-        noiseEffect?.release(); noiseEffect = null
+        runCatching { noiseEffect?.release() }; noiseEffect = null
         recorder?.let { runCatching { it.stop() }; runCatching { it.release() } }; recorder = null
         track?.let { runCatching { it.stop() }; runCatching { it.release() } }; track = null
         tone.close()

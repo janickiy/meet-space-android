@@ -2,8 +2,6 @@ package com.meetspace.app
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
-import android.media.ExifInterface
 import android.util.LruCache
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -14,9 +12,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Groups
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -37,7 +32,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.InputStream
@@ -45,9 +39,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 internal val LocalAvatarImages = staticCompositionLocalOf<AvatarImageLoader?> { null }
@@ -58,11 +49,13 @@ internal class AvatarImageLoader(
     private val group: suspend (String) -> ByteArray,
     private val isCurrent: () -> Boolean,
 ) : Closeable {
+    private data class Key(val id: String, val version: String, val group: Boolean)
+
     private val lock = Any()
     private var closed = false
-    private val permits = Semaphore(2)
-    private val cache = object : LruCache<String, Bitmap>(4 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+    private val requests = ThumbnailRequests<Key>()
+    private val cache = object : LruCache<Key, Bitmap>(4 * 1024 * 1024) {
+        override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
     }
     internal val cachedBytes get() = synchronized(lock) { cache.size() }
 
@@ -79,13 +72,13 @@ internal class AvatarImageLoader(
         } finally { bytes.fill(0); decoded?.recycle() }
     }
 
-    suspend fun load(id: String, version: String, isGroup: Boolean): Bitmap? = withContext(Dispatchers.IO) {
-        val key = "${if (isGroup) "group" else "user"}|$id|$version"
-        permits.withPermit {
-            currentCoroutineContext().ensureActive()
+    suspend fun load(id: String, version: String, isGroup: Boolean): Bitmap? {
+        val key = Key(id, version, isGroup)
+        return requests.load(key, cached = {
+            synchronized(lock) { if (closed || !isCurrent()) null else cache.get(key) }
+        }) fetch@{
             synchronized(lock) {
-                if (closed || !isCurrent()) return@withPermit null
-                cache.get(key)?.let { return@withPermit it }
+                if (closed || !isCurrent()) return@fetch null
             }
             var bitmap: Bitmap? = null
             var published = false
@@ -95,7 +88,7 @@ internal class AvatarImageLoader(
                 currentCoroutineContext().ensureActive()
                 val decoded = bitmap
                 if (decoded != null) synchronized(lock) {
-                    if (closed || !isCurrent()) return@withPermit null
+                    if (closed || !isCurrent()) return@fetch null
                     cache.put(key, decoded)
                     published = true
                 }
@@ -138,15 +131,20 @@ internal fun AvatarImage(
     Box(modifier.size(size, height).clip(shape).background(background)
         .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
         val photo = bitmap
-        if (photo != null) Image(photo.asImageBitmap(), contentDescription = null, modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+        if (photo != null) Image(remember(photo) { photo.asImageBitmap() }, contentDescription = null, modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop)
         else {
-            val initials = name.trim().split(Regex("\\s+")).mapNotNull { it.firstOrNull(Char::isLetterOrDigit)?.uppercaseChar() }
-                .take(if (singleInitial) 1 else 2).joinToString("")
+            val initials = remember(name, singleInitial) {
+                name.trim().split(avatarWordSeparator).asSequence()
+                    .mapNotNull { it.firstOrNull(Char::isLetterOrDigit)?.uppercaseChar() }
+                    .take(if (singleInitial) 1 else 2).joinToString("")
+            }
             Text(initials.ifBlank { "?" }, fontSize = (size.value * .34f).coerceIn(11f, 26f).sp,
                 fontWeight = FontWeight.SemiBold, color = foreground)
         }
     }
 }
+
+private val avatarWordSeparator = Regex("\\s+")
 
 internal data class AvatarEditTarget(val id: String, val version: String?, val group: Boolean = false)
 
@@ -223,9 +221,6 @@ internal fun rememberAvatarPicker(
     }
 }
 
-private const val MAX_AVATAR_INPUT_BYTES = 8 * 1024 * 1024
-private const val MAX_AVATAR_UPLOAD_BYTES = 2 * 1024 * 1024
-
 internal suspend fun readAvatarInput(input: InputStream): ByteArray {
     val output = ByteArrayOutputStream()
     val buffer = ByteArray(16 * 1024)
@@ -233,48 +228,11 @@ internal suspend fun readAvatarInput(input: InputStream): ByteArray {
         currentCoroutineContext().ensureActive()
         val count = input.read(buffer)
         if (count == -1) break
-        require(count <= MAX_AVATAR_INPUT_BYTES - output.size()) { "Выберите изображение размером до 8 МБ." }
+        require(count <= MAX_AVATAR_CROP_INPUT_BYTES - output.size()) { "Выберите изображение размером до 8 МБ." }
         output.write(buffer, 0, count)
     }
     require(output.size() > 0) { "Выбранный файл пуст." }
     return output.toByteArray()
-}
-
-/** Decode with subsampling, honour camera EXIF orientation, and encode a small square JPEG. */
-internal fun normalizeAvatarImage(bytes: ByteArray): ByteArray {
-    require(bytes.isNotEmpty() && bytes.size <= MAX_AVATAR_INPUT_BYTES) { "Выберите изображение размером до 8 МБ." }
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-    val width = bounds.outWidth; val height = bounds.outHeight
-    require(width in 1..32_768 && height in 1..32_768 && width.toLong() * height <= 100_000_000L) { "Не удалось прочитать изображение или его разрешение слишком велико." }
-    var sample = 1
-    while (maxOf(width, height) / sample > 1024) sample *= 2
-    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
-        inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888
-    }) ?: throw IllegalArgumentException("Не удалось прочитать изображение.")
-    val bitmaps = linkedSetOf(decoded)
-    try {
-        val orientation = runCatching { ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-        val matrix = Matrix().apply {
-            when (orientation) {
-                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
-                ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)
-                ExifInterface.ORIENTATION_FLIP_VERTICAL -> setScale(1f, -1f)
-                ExifInterface.ORIENTATION_TRANSPOSE -> { setRotate(90f); postScale(-1f, 1f) }
-                ExifInterface.ORIENTATION_ROTATE_90 -> setRotate(90f)
-                ExifInterface.ORIENTATION_TRANSVERSE -> { setRotate(-90f); postScale(-1f, 1f) }
-                ExifInterface.ORIENTATION_ROTATE_270 -> setRotate(-90f)
-            }
-        }
-        val oriented = if (matrix.isIdentity) decoded else Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also(bitmaps::add)
-        val edge = minOf(oriented.width, oriented.height)
-        val square = Bitmap.createBitmap(oriented, (oriented.width - edge) / 2, (oriented.height - edge) / 2, edge, edge).also(bitmaps::add)
-        val scaled = if (edge > 512) Bitmap.createScaledBitmap(square, 512, 512, true).also(bitmaps::add) else square
-        val output = ByteArrayOutputStream()
-        require(scaled.compress(Bitmap.CompressFormat.JPEG, 90, output)) { "Не удалось подготовить изображение." }
-        require(output.size() in 1..MAX_AVATAR_UPLOAD_BYTES) { "Не удалось уменьшить изображение до 2 МБ." }
-        return output.toByteArray()
-    } finally { bitmaps.forEach(Bitmap::recycle) }
 }
 
 private fun decodeAvatarThumbnail(bytes: ByteArray): Bitmap? {

@@ -11,7 +11,10 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.first
 import kotlin.coroutines.coroutineContext
+import kotlin.random.Random
+import kotlin.time.TimeSource
 
 /** Bounded RAM history. Account/origin changes discard drafts, attachments and event state. */
 class MessagingViewModel(private val foundation: FoundationRepository, private val repository: MessagingRepository,
@@ -27,6 +30,8 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
     private var nextTicket = 0L
     private var visible = false
     private var foreground = false
+    private val networkAvailable = MutableStateFlow(true)
+    private var networkRevision = 0L
     private var eventJob: Job? = null
     private var eventSession: UserEvents? = null
     private var reconcileJob: Job? = null
@@ -45,6 +50,7 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
     private val eventIds = linkedSetOf<String>()
     private val readThrough = mutableMapOf<String, String>()
     private val pendingNotifications = linkedSetOf<String>()
+    private val pageCursors = mutableMapOf<String, PageCursorHistory>()
     private val notificationPageCursors = linkedSetOf<String>()
     private var notificationListener: ((InboxNotification) -> Unit)? = null
     private var callEventListener: ((UserEvent) -> Unit)? = null
@@ -82,6 +88,26 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
         foreground = value
         if (value && scope() != null) { mutable.update { it.copy(selfId = selfId()) }; startEvents(); deliverPendingNotifications() } else stopEvents()
     }
+    internal fun defaultNetworkChanged(available: Boolean) {
+        networkRevision++
+        networkAvailable.value = available
+        if (!foreground || scope() == null) return
+        // A silent half-open socket can outlive its Android network. Preserve the chat
+        // cache and the backoff of pending retries, replacing only a live session.
+        if (eventSession != null) {
+            eventJob?.cancel()
+            eventJob = null
+            eventSession?.close()
+            eventSession = null
+            startEvents()
+        }
+        if (!available && eventJob?.isActive == true) showOfflineHistory()
+    }
+
+    private fun showOfflineHistory() {
+        mutable.update { it.copy(realtimeLabel = "Нет связи. Доступна загруженная история.") }
+    }
+
     fun workspaceVisible(value: Boolean) { visible = value }
     fun notificationPermission(enabled: Boolean) { mutable.update { it.copy(notificationPermissionEnabled = enabled) } }
     fun onNotification(listener: ((InboxNotification) -> Unit)?) {
@@ -92,6 +118,7 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
     fun onCallEvent(listener: ((UserEvent) -> Unit)?) { callEventListener = listener }
     fun suspendWork() {
         generation++; jobs.values.toList().forEach(Job::cancel); jobs.clear(); tickets.clear()
+        pageCursors.clear()
         hiddenIds = emptySet(); hiddenIdsLoaded = false; latestHistoryMessage = null; forwardRequestId = null
         stopEvents(); history.clear(); eventIds.clear(); readThrough.clear(); pendingNotifications.clear(); notificationPageCursors.clear(); outgoing.clear(); persisting.clear(); durableOutgoing.clear(); retiredOutgoing.clear(); groupAttempt = null; mutable.value = MessagingUiState()
     }
@@ -120,7 +147,7 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
         val old = s.conversations
         mutable.update { it.copy(conversations = old.copy(loading = true, error = null)) }
         request("conversations", { if (debounce) delay(300); loadHiddenIds(); repository.conversations(ChatQuery(s.query, when (s.filter) { ChatFilter.DIRECT -> "direct"; ChatFilter.GROUP -> "group"; else -> null }, s.filter == ChatFilter.UNREAD, cursor)) }, { page ->
-            verifyCursor(cursor, page.nextCursor)
+            verifyCursor("conversations", cursor, page.nextCursor)
             val items = if (append) merge(old.data.orEmpty(), page.items) { it.id } else page.items
             mutable.update { it.copy(conversations = MessagingLoad(items.take(300).map(::visibleConversation)), conversationCursor = page.nextCursor.takeIf { items.size < 300 }) }
         }, { e -> mutable.update { it.copy(conversations = it.conversations.copy(loading = false, error = e.message)) } })
@@ -142,6 +169,7 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
             localMessages = emptyList(), pendingSend = false, sending = false, attachmentBusy = false, avatarBusy = false, peerOnline = null, forwarding = null) }
     }
     private fun cancelConversationWork() {
+        listOf("chat-materials", "messages", "forward", "searchMessages", "pins").forEach(pageCursors::remove)
         listOf("outgoing-load", "detail", "messages", "members", "presence", "send", "attachment", "export", "read", "searchMessages", "pins", "context", "group-avatar").forEach(::cancel)
         latestHistoryMessage = null
         resetForwarding()
@@ -185,7 +213,7 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
         val retained = previous?.data.takeIf { append }
         mutable.update { it.copy(chatMaterials = ChatMaterialsUiState(kind, MessagingLoad(retained, loading = true))) }
         request("chat-materials", { loadHiddenIds(); repository.conversationMaterials(id, kind, cursor) }, { page ->
-            verifyCursor(cursor, page?.nextCursor)
+            verifyCursor("chat-materials", cursor, page?.nextCursor)
             val result = page?.let {
                 val items = (retained?.items.orEmpty() + it.items).filterNot { material -> material.messageId in hiddenIds }
                     .distinctBy { material -> material.attachment?.id ?: material.link }
@@ -210,7 +238,7 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
         val old = s.messages
         mutable.update { it.copy(messages = old.copy(loading = true, error = null)) }
         request("messages", { loadHiddenIds(); repository.messages(id, cursor) }, { page ->
-            verifyCursor(cursor, page.nextCursor)
+            verifyCursor("messages", cursor, page.nextCursor)
             if (!append) latestHistoryMessage = page.items.maxByOrNull { it.sequence }?.let { it.sequence to it.id }
             val retained = if (append) old.data.orEmpty() else old.data.orEmpty().filter { known -> page.items.any { it.id == known.id } }
             // Older pagination moves the bounded window towards the requested page.
@@ -243,27 +271,37 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
         // Only the canonical detail/history handlers may invalidate that authorization.
         if (resourceDenied(error) && state.value.selectedId == id) loadDetail()
     }
-    fun draft(value: String) { if (!state.value.sending) mutable.update { it.copy(draft = value.take(8000), drafts = boundedDrafts(it.drafts, it.selectedId, value.take(8000))) } }
+    fun draft(value: String) {
+        if (state.value.sending) return
+        val text = value.take(8000)
+        mutable.update {
+            it.copy(draft = text, drafts = if (it.editing == null) boundedDrafts(it.drafts, it.selectedId, text) else it.drafts)
+        }
+    }
     fun reply(message: ChatMessage) {
-        if (canActOnMessage(message) && !state.value.sending) mutable.update { it.copy(replyTo = message, editing = null) }
+        if (canActOnMessage(message) && !state.value.sending) {
+            mutable.update { it.copy(replyTo = message, editing = null, draft = it.newMessageDraft()) }
+        }
     }
     fun edit(message: ChatMessage) {
-        if (!canActOnMessage(message) || state.value.sending || message.senderId != selfId() || message.forwardedSenderName != null) return
-        mutable.update { it.copy(editing = message, replyTo = null, draft = message.text, attachments = emptyList()) }
+        if (!canActOnMessage(message) || state.value.sending || state.value.attachmentBusy || message.senderId != selfId() || message.forwardedSenderName != null) return
+        mutable.update { it.copy(editing = message, replyTo = null, draft = message.text) }
     }
-    fun cancelCompose() { mutable.update { it.copy(editing = null, replyTo = null, draft = "") } }
+    fun cancelCompose() {
+        mutable.update { it.copy(editing = null, replyTo = null, draft = if (it.editing != null) it.newMessageDraft() else "") }
+    }
     fun send() {
         val s = state.value; val id = s.selectedId ?: return
         val identity = scope() ?: return
         if (s.sending || s.attachmentBusy || s.draft.codePointCount(0, s.draft.length) > 4000) return
-        if (s.draft.isBlank() && s.attachments.isEmpty()) return
         val editing = s.editing
+        if (s.draft.isBlank() && (editing != null || s.attachments.isEmpty())) return
         if (editing != null) {
             mutable.update { it.copy(sending = true, error = null, notice = null) }
             request("send", { repository.editMessage(id, editing.id, s.draft.trim()) }, { result ->
                 cancel("messages")
                 mutable.update { it.copy(messages = MessagingLoad(mergeMessages(it.messages.data.orEmpty(), listOf(result))),
-                    draft = "", editing = null, replyTo = null, sending = false, error = null, notice = null) }
+                    draft = it.newMessageDraft(), editing = null, replyTo = null, sending = false, error = null, notice = null) }
                 rememberHistory()
             }, { mutable.update { it.copy(sending = false, error = null, notice = null) } })
             return
@@ -316,13 +354,13 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
             } else history.remove(row.targetId)
             loadConversations(false)
         }, {
-            outgoing[row.clientRequestId]?.let { outgoing[row.clientRequestId] = it.copy(failed = true, sending = false) }
+            outgoing.markSendFailed(row.clientRequestId)
             trimOutgoing(); publishOutgoing()
             mutable.update { it.copy(error = null, notice = null) }
         })
         job?.invokeOnCompletion {
             if (!acknowledged && scope() == identity) {
-                outgoing[row.clientRequestId]?.let { outgoing[row.clientRequestId] = it.copy(failed = true, sending = false) }
+                outgoing.markSendFailed(row.clientRequestId)
                 trimOutgoing(); publishOutgoing()
             }
         }
@@ -351,8 +389,9 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
     }
     private fun reconcileOutgoing(id: String, items: List<ChatMessage>) {
         val identity = scope() ?: return
-        outgoing.values.filter { row -> row.targetId == id && items.any { it.senderId == selfId() && it.clientRequestId == row.clientRequestId } }
-            .toList().forEach { row -> cancel("outgoing-${row.clientRequestId}"); removeOutgoing(identity, row) }
+        val self = selfId()
+        outgoing.values.confirmedBy(id, items) { if (it.senderId == self) it.clientRequestId else null }
+            .forEach { row -> cancel("outgoing-${row.clientRequestId}"); removeOutgoing(identity, row) }
     }
     fun delete(message: ChatMessage) {
         if (!canActOnMessage(message) || message.senderId != selfId()) return
@@ -398,7 +437,7 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
                     viewingContext = current.viewingContext && !hiddenFocus,
                     replyTo = current.replyTo?.takeUnless { it.id in hiddenIds },
                     editing = current.editing.takeUnless { hiddenEdit },
-                    draft = if (hiddenEdit) "" else current.draft,
+                    draft = if (hiddenEdit) current.newMessageDraft() else current.draft,
                     detail = current.detail.copy(data = current.detail.data?.let(::visibleConversation)),
                     conversations = current.conversations.copy(data = current.conversations.data?.map(::visibleConversation)),
                     folderEntries = current.folderEntries.copy(data = current.folderEntries.data?.map(::visibleFolderEntry)),
@@ -492,7 +531,7 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
             if (debounce) delay(250)
             repository.conversations(ChatQuery(search = current.query.trim(), cursor = cursor))
         }, { page ->
-            verifyCursor(cursor, page.nextCursor)
+            verifyCursor("forward", cursor, page.nextCursor)
             updateForwarding {
                 val retained = it.conversations.data.orEmpty().takeIf { append }.orEmpty()
                 val conversations = merge(retained, page.items) { chat -> chat.id }.filter { chat -> chat.type == "direct" || chat.type == "group" }
@@ -564,6 +603,9 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
         while (next.size > 20) next.remove(next.keys.first())
         return next
     }
+    private fun MessagingUiState.newMessageDraft(): String =
+        if (editing == null) draft else selectedId?.let(drafts::get).orEmpty()
+
     private fun rememberDraft() {
         val s = state.value
         // An uncertain send must never be restored as a new message with a different idempotency key.
@@ -581,7 +623,7 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
         mutable.update { it.copy(searchQuery = q, searchResults = if (append) it.searchResults.copy(loading = true, error = null) else MessagingLoad(loading = q.trim().length >= 2), searchCursor = cursor) }
         if (q.trim().length < 2) return
         request("searchMessages", { delay(300); loadHiddenIds(); repository.searchMessages(id, q.trim(), cursor) }, { page ->
-            verifyCursor(cursor, page.nextCursor)
+            verifyCursor("searchMessages", cursor, page.nextCursor)
             mutable.update { it.copy(searchResults = MessagingLoad(visibleMessages(if (append) merge(it.searchResults.data.orEmpty(), page.items) { it.id } else page.items).take(200)), searchCursor = page.nextCursor.takeIf { _ -> (it.searchResults.data?.size ?: 0) < 180 }) }
         }, { e ->
             mutable.update { it.copy(searchResults = if (resourceDenied(e)) MessagingLoad(error = e.message) else it.searchResults.copy(loading = false, error = e.message),
@@ -594,7 +636,7 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
         if (append && (cursor == null || s.pins.loading)) return
         mutable.update { it.copy(pins = it.pins.copy(loading = true, error = null)) }
         request("pins", { loadHiddenIds(); repository.messagePins(id, cursor) }, { page ->
-            verifyCursor(cursor, page.nextCursor)
+            verifyCursor("pins", cursor, page.nextCursor)
             mutable.update { it.copy(pins = MessagingLoad(visibleMessages(if (append) merge(it.pins.data.orEmpty(), page.items) { it.id } else page.items).take(100)), pinsCursor = page.nextCursor) }
         }, { e ->
             mutable.update { it.copy(pins = if (resourceDenied(e)) MessagingLoad(error = e.message) else it.pins.copy(loading = false, error = e.message),
@@ -670,6 +712,8 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
             { e -> mutable.update { it.copy(attachmentBusy = false, error = e.message) }; revalidateResourceAccess(id, e) })
     }
     fun removeAttachment(id: String) { if (!state.value.sending) mutable.update { it.copy(attachments = it.attachments.filterNot { item -> item.id == id }) } }
+    internal val mediaIdentity: String? get() = scope()
+
     internal suspend fun downloadMedia(attachment: ChatAttachment): ByteArray {
         val conversation = attachment.conversationId
         val (identity, epoch) = withContext(Dispatchers.Main.immediate) {
@@ -764,8 +808,6 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
     }
     fun addMember(user: String) = groupChange { repository.addGroupMembers(it, listOf(user)) }
     fun removeMember(user: String) = groupChange { repository.removeGroupMember(it, user) }
-    fun changeRole(user: String, role: String) = groupChange { repository.changeGroupRole(it, user, role) }
-    fun transferOwnership(user: String) = groupChange { repository.transferGroupOwnership(it, user) }
     fun leaveGroup() { val id = state.value.selectedId ?: return; mutate({ repository.leaveGroup(id) }) { back(); history.remove(id); loadConversations(false) } }
     fun deleteGroup() { val id = state.value.selectedId ?: return; mutate({ repository.deleteGroup(id) }) { back(); history.remove(id); loadConversations(false) } }
     fun conversationNotifications(enabled: Boolean) = groupChange { repository.setConversationNotifications(it, enabled) }
@@ -794,7 +836,7 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
         update(old.copy(loading = true, error = null), cursor)
         request(if (candidates) "folderCandidates" else "folderItems",
             { if (!append) delay(250); loadHiddenIds(); repository.folderItems(id, FolderQuery(type = if (candidates) "all" else s.folderFilter, search = if (candidates) s.candidateQuery else s.query, cursor = cursor, candidates = candidates)) },
-            { page -> verifyCursor(cursor, page.nextCursor); val items = if (append) merge(old.data.orEmpty(), page.items) { it.type + it.id } else page.items
+            { page -> verifyCursor(if (candidates) "folderCandidates" else "folderItems", cursor, page.nextCursor); val items = if (append) merge(old.data.orEmpty(), page.items) { it.type + it.id } else page.items
                 update(MessagingLoad(items.take(300).map(::visibleFolderEntry)), page.nextCursor.takeIf { items.size < 300 }) },
             { e ->
                 val current = if (candidates) state.value.folderCandidates else state.value.folderEntries
@@ -979,18 +1021,31 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
         if (eventJob?.isActive == true || scope() == null) return
         val epoch = generation; val expectedScope = scope()
         eventJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            var attempt = 0
+            var retryWindowMs = 2_000L
+            var firstAttempt = true
             while (isActive && foreground && epoch == generation && expectedScope == scope()) {
+                if (!networkAvailable.value) {
+                    showOfflineHistory()
+                    networkAvailable.first { it }
+                    ensureActive()
+                    if (!foreground || epoch != generation || expectedScope != scope()) break
+                }
+                val networkAtOpen = networkRevision
                 var ownedSession: UserEvents? = null
-                try {
-                    mutable.update { it.copy(realtimeLabel = if (attempt == 0) "Подключаем обновления…" else "Восстанавливаем обновления…") }
+                var connectedAt: TimeSource.Monotonic.ValueTimeMark? = null
+                var rateLimited = false
+                val retryable = try {
+                    mutable.update { it.copy(realtimeLabel = if (firstAttempt) "Подключаем обновления…" else "Восстанавливаем обновления…") }
+                    firstAttempt = false
                     val session = repository.openUserEvents(); ownedSession = session; ensureActive()
-                    if (expectedScope != scope()) { session.close(); break }
+                    if (expectedScope != scope()) break
+                    if (networkAtOpen != networkRevision) continue
                     eventSession = session
                     for (event in session.events) {
                         ensureActive(); if (expectedScope != scope()) break
-                        if (event.type == "connected" || event.type == "call.updated") callEventListener?.invoke(event)
                         if (event.type == "connected") {
+                            connectedAt = TimeSource.Monotonic.markNow()
+                            callEventListener?.invoke(event)
                             listOf("pins", "searchMessages", "context").forEach { key -> this@MessagingViewModel.cancel(key) }
                             history.clear()
                             mutable.update { it.copy(realtimeLabel = "Обновления подключены", pins = MessagingLoad(), searchResults = MessagingLoad(), searchCursor = null, pinsCursor = null, viewingContext = false, focusedMessageId = null) }
@@ -998,16 +1053,43 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
                         }
                         if (!eventIds.add(event.id)) continue
                         if (eventIds.size > 512) eventIds.remove(eventIds.first())
-                        if (event.type == "notification.created") event.notificationId?.let { queueNotification(it); notifications(false) }
+                        if (event.type == "call.updated") callEventListener?.invoke(event)
+                        if (event.type == "notification.created") event.notificationId?.let {
+                            queueNotification(it)
+                            // Keep every alert ID. The trailing reconciliation refreshes the inbox for the entire burst.
+                            if (reconcileJob?.isActive != true) notifications(false)
+                        }
                         scheduleReconcile(event)
-                    }; attempt++
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (closed: UserEventsDisconnected) { if (!closed.retryable) { mutable.update { it.copy(realtimeLabel = "Обновления недоступны. Обновите вручную.") }; break }; attempt++ }
-                catch (_: Exception) { attempt++ }
-                finally { ownedSession?.close(); if (eventSession === ownedSession) eventSession = null }
-                if (expectedScope != scope() || epoch != generation) break
-                mutable.update { it.copy(realtimeLabel = "Нет связи. Доступна загруженная история.") }
-                delay((2000L * attempt.coerceAtLeast(1)).coerceAtMost(30_000L))
+                    }
+                    true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (closed: UserEventsDisconnected) {
+                    rateLimited = closed.rateLimited
+                    closed.retryable
+                } catch (failure: AppFailure) {
+                    rateLimited = failure.kind == FailureKind.RATE_LIMITED
+                    rateLimited || failure.kind in setOf(FailureKind.NETWORK, FailureKind.TIMEOUT, FailureKind.UNAVAILABLE)
+                } catch (_: java.io.IOException) {
+                    true
+                } catch (_: Exception) {
+                    false
+                } finally {
+                    ownedSession?.close()
+                    if (eventSession === ownedSession) eventSession = null
+                }
+                ensureActive()
+                if (!foreground || expectedScope != scope() || epoch != generation) break
+                if (!retryable) {
+                    mutable.update { it.copy(realtimeLabel = "Обновления недоступны. Обновите вручную.") }
+                    break
+                }
+                showOfflineHistory()
+                // Do not reset on a handshake alone: repeated immediate disconnects must back off.
+                if ((connectedAt?.elapsedNow()?.inWholeSeconds ?: 0) >= 30) retryWindowMs = 2_000L
+                if (rateLimited) retryWindowMs = 30_000L
+                delay(Random.nextLong(retryWindowMs * 3 / 4, retryWindowMs + 1))
+                retryWindowMs = (retryWindowMs * 2).coerceAtMost(30_000L)
             }
         }
         eventJob?.start()
@@ -1028,7 +1110,8 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
             mutable.update { it.copy(messages = MessagingLoad(), pins = MessagingLoad(), searchResults = MessagingLoad(), viewingContext = false, focusedMessageId = null, drafts = it.drafts - it.selectedId.orEmpty(), draft = "", replyTo = null, editing = null, attachments = emptyList(), pendingSend = false, forwarding = null) }
         } else if (event.conversationId == state.value.selectedId && event.type == "message.deleted") {
             listOf("messages", "pins", "searchMessages", "context").forEach(::cancel)
-            mutable.update { it.copy(messages = MessagingLoad(), pins = MessagingLoad(), searchResults = MessagingLoad(), viewingContext = false, focusedMessageId = null, replyTo = null, editing = null) }
+            mutable.update { it.copy(messages = MessagingLoad(), pins = MessagingLoad(), searchResults = MessagingLoad(), viewingContext = false, focusedMessageId = null,
+                replyTo = null, editing = null, draft = it.newMessageDraft()) }
         }
         if (event.conversationId == state.value.selectedId && (event.type.startsWith("message.") || event.type == "conversation.history.cleared")) {
             state.value.chatMaterials?.let { loadConversationMaterials(it.kind, false) }
@@ -1093,7 +1176,9 @@ class MessagingViewModel(private val foundation: FoundationRepository, private v
             }
         })
     }
-    private fun verifyCursor(previous: String?, next: String?) { if (previous != null && previous == next) throw AppFailure(FailureKind.INVALID_RESPONSE, "Сервер повторил страницу. Обновите список.") }
+    private fun verifyCursor(feed: String, previous: String?, next: String?) {
+        pageCursors.getOrPut(feed) { PageCursorHistory() }.accept(previous, next)
+    }
     private fun <T> merge(old: List<T>, new: List<T>, key: (T) -> String): List<T> = (old + new).associateBy(key).values.toList()
     private fun mergeMessages(old: List<ChatMessage>, new: List<ChatMessage>, keepOldest: Boolean = false): List<ChatMessage> =
         visibleMessages((old + new).groupBy { it.id }.values.map { copies -> copies.maxWith(compareBy<ChatMessage> { it.version }.thenBy { it.updatedAt }) })

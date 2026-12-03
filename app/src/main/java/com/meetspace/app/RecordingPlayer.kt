@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.*
 import androidx.media3.common.util.UnstableApi
@@ -85,8 +86,16 @@ fun RecordingPlayer(playback: RecordingPlayback, close: () -> Unit, retry: () ->
             playWhenReady = playback.playWhenReady
         }
     }
-    LaunchedEffect(player, playback) { playback.seekRequest.collect { it?.let { (_, position) -> player.seekTo(position) } } }
-    DisposableEffect(player, lifecycle) {
+    LaunchedEffect(player, playback) {
+        playback.seekRequest.collect { request ->
+            if (request != null) {
+                player.seekTo(request.second)
+                // A recreated player already restores positionMs. Do not replay a consumed seek.
+                playback.seekRequest.compareAndSet(request, null)
+            }
+        }
+    }
+    DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() { renderedFrame = true }
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
@@ -97,34 +106,30 @@ fun RecordingPlayer(playback: RecordingPlayback, close: () -> Unit, retry: () ->
             override fun onPlayerError(error: PlaybackException) { failed = true; ready = false }
             override fun onPlaybackStateChanged(playbackState: Int) { ready = playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED }
         }
+        player.addListener(listener)
+        player.prepare()
+        onDispose {
+            playback.positionMs = player.currentPosition
+            playback.playWhenReady = player.playWhenReady
+            player.removeListener(listener)
+            // Media3 1.11.1 can flush a final onEvents while removing its stuck-player
+            // listener. Enter IDLE first so that callback cannot re-arm a duration timer.
+            try { player.stop() } finally { player.release() }
+        }
+    }
+    DisposableEffect(player, lifecycle, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 playback.positionMs = player.currentPosition
                 if ((context as? android.app.Activity)?.isChangingConfigurations != true) player.pause()
             }
         }
-        player.addListener(listener); lifecycle.addObserver(observer); player.prepare()
-        onDispose {
-            playback.positionMs = player.currentPosition
-            playback.playWhenReady = player.playWhenReady
-            lifecycle.removeObserver(observer); player.removeListener(listener)
-            // Media3 1.11.1 can flush a final onEvents while removing its stuck-player
-            // listener. Enter IDLE first so that callback cannot re-arm a duration timer.
-            try { player.stop() } finally { player.release() }
-        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
     BackHandler(onBack = close)
     if (inline) {
         val ratio = if (LocalConfiguration.current.screenWidthDp < 600) 16f / 11f else 16f / 10f
-        var position by remember(player) { mutableLongStateOf(player.currentPosition.coerceAtLeast(0)) }
-        var duration by remember(player) { mutableStateOf<Long?>(playback.access.file.durationSec?.times(1000)) }
-        LaunchedEffect(player, failed) {
-            while (!failed) {
-                position = player.currentPosition.coerceAtLeast(0)
-                player.duration.takeIf { it > 0 }?.let { duration = it }
-                delay(250)
-            }
-        }
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(RecordingStageColor).testTag("recording-player-screen")) {
             Box(Modifier.fillMaxWidth().aspectRatio(ratio)) {
                 if (failed) Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -148,11 +153,8 @@ fun RecordingPlayer(playback: RecordingPlayback, close: () -> Unit, retry: () ->
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Закрыть проигрыватель", tint = Color.White)
                 }
             }
-            if (!failed) RecordingPlaybackControls(position, duration, playing = playRequested && player.playbackState != Player.STATE_ENDED,
-                enabled = ready, onToggle = {
-                    if (player.playbackState == Player.STATE_ENDED) { player.seekToDefaultPosition(); player.play() }
-                    else if (player.playWhenReady) player.pause() else player.play()
-                }, onSeek = if (player.isCurrentMediaItemSeekable) ({ target -> player.seekTo(target); position = target }) else null)
+            if (!failed) InlineRecordingControls(player, playback.access.file.durationSec?.times(1000),
+                playing, playRequested, ready)
         }
         return
     }
@@ -175,4 +177,49 @@ fun RecordingPlayer(playback: RecordingPlayback, close: () -> Unit, retry: () ->
             }
         }
     }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+@Composable
+private fun InlineRecordingControls(
+    player: Player,
+    initialDuration: Long?,
+    playing: Boolean,
+    playRequested: Boolean,
+    ready: Boolean,
+) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var position by remember(player) { mutableLongStateOf(player.currentPosition.coerceAtLeast(0L)) }
+    var duration by remember(player, initialDuration) { mutableStateOf(initialDuration) }
+    fun updatePosition() {
+        position = player.currentPosition.coerceAtLeast(0L)
+        player.duration.takeIf { it > 0 }?.let { duration = it }
+    }
+
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                updatePosition()
+            }
+        }
+        player.addListener(listener)
+        updatePosition()
+        onDispose { player.removeListener(listener) }
+    }
+    LaunchedEffect(player, lifecycle, playing) {
+        if (playing) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                updatePosition()
+                delay(250)
+            }
+        }
+    }
+
+    RecordingPlaybackControls(position, duration, playing = playRequested && player.playbackState != Player.STATE_ENDED,
+        enabled = ready,
+        onToggle = {
+            if (player.playbackState == Player.STATE_ENDED) { player.seekToDefaultPosition(); player.play() }
+            else if (player.playWhenReady) player.pause() else player.play()
+        },
+        onSeek = if (player.isCurrentMediaItemSeekable) ({ target -> player.seekTo(target); position = target }) else null)
 }

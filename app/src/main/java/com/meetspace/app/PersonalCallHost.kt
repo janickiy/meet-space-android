@@ -10,10 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.compose.material3.*
-import androidx.compose.foundation.layout.*
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -29,6 +26,7 @@ fun PersonalCallHost(model: DirectCallViewModel, session: DirectCallSession, eng
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val callId = session.call?.id
+    val mediaForCall = session.personalMedia(media)
     val (preferences, _) = rememberAccountDevicePreferences()
     var permissionTarget by remember { mutableStateOf<PersonalPermissionTarget?>(null) }
     var projectionTarget by remember { mutableStateOf<String?>(null) }
@@ -58,7 +56,7 @@ fun PersonalCallHost(model: DirectCallViewModel, session: DirectCallSession, eng
         if (target == null || !hostActive || !latest.visible || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
             target.callId != latest.call?.id || target.selfId != latest.selfId || target.clientId != latest.clientId || !latest.canControl) return@rememberLauncherForActivityResult
         when (target.action) {
-            "accept" -> model.accept(latest.microphoneWanted && allowed(Manifest.permission.RECORD_AUDIO), latest.cameraWanted && allowed(Manifest.permission.CAMERA))
+            "accept" -> model.accept(latest.microphoneWanted && allowed(Manifest.permission.RECORD_AUDIO), latest.cameraWanted && allowed(Manifest.permission.CAMERA), target.callId)
             "microphone", "camera" -> {
                 val microphone = target.action == "microphone"
                 if (!allowed(if (microphone) Manifest.permission.RECORD_AUDIO else Manifest.permission.CAMERA)) {
@@ -75,7 +73,7 @@ fun PersonalCallHost(model: DirectCallViewModel, session: DirectCallSession, eng
                         else "Доступ разрешён. Включите камеру после подключения.")
                 } else if (actual.phase == CallPhase.PREJOIN && latest.call?.status == "ringing" ||
                     actual.phase == CallPhase.CONNECTED && latest.ownsMedia) {
-                    if (microphone) model.microphone(true) else model.camera(true)
+                    if (microphone) model.microphone(true, target.callId) else model.camera(true, target.callId)
                 }
             }
         }
@@ -105,21 +103,20 @@ fun PersonalCallHost(model: DirectCallViewModel, session: DirectCallSession, eng
     LaunchedEffect(callId, session.ownsMedia, session.call?.status) {
         // A ringing incoming call never opens Android device permission dialogs by itself.
         if (session.ownsMedia && session.call?.status == "ringing" && session.microphoneWanted) {
-            if (allowed(Manifest.permission.RECORD_AUDIO)) model.microphone(true)
+            if (allowed(Manifest.permission.RECORD_AUDIO)) model.microphone(true, callId)
             else request("microphone", listOf(Manifest.permission.RECORD_AUDIO))
         }
     }
-    LaunchedEffect(media.phase, media.routes, preferences.speaker) {
-        if (media.phase != CallPhase.CONNECTED) routeChosen = false
-        if (media.phase == CallPhase.CONNECTED && !routeChosen) {
-            preferredAudioRoute(preferences.speaker, media.routes)?.let {
+    LaunchedEffect(callId, mediaForCall.phase, mediaForCall.routes, preferences.speaker) {
+        if (mediaForCall.phase != CallPhase.CONNECTED) routeChosen = false
+        if (callId != null && mediaForCall.phase == CallPhase.CONNECTED && !routeChosen) {
+            preferredAudioRoute(preferences.speaker, mediaForCall.routes)?.let {
                 routeChosen = true
-                if (!it.selected) engine.audioRoute(it.id)
+                if (!it.selected) engine.audioRoute(it.id, expectedDirectCallId = callId)
             }
         }
     }
     BackHandler(onBack = minimize)
-    val mediaForCall = if (media.directCallId == callId) media else CallState()
     val phase = when {
         session.otherDevice -> PersonalCallUiPhase.ENDED
         session.call?.active == false -> PersonalCallUiPhase.ENDED
@@ -144,7 +141,7 @@ fun PersonalCallHost(model: DirectCallViewModel, session: DirectCallSession, eng
         }
     }
     val waiting = session.call?.status == "ringing"
-    val otherMedia = media.visible && media.directCallId != callId
+    val otherMedia = media.visible && (callId == null || media.directCallId != callId)
     PersonalCallUi(PersonalCallUiState(callId = callId.orEmpty(), peerName = session.peer?.displayName.orEmpty(), selfName = selfName,
         phase = phase, media = mediaForCall.copy(
             videos = if (preferences.hideParticipantVideo) emptyList() else mediaForCall.videos,
@@ -159,27 +156,29 @@ fun PersonalCallHost(model: DirectCallViewModel, session: DirectCallSession, eng
         PersonalCallActions(minimize = minimize,
             microphone = {
                 val enabled = if (waiting) session.microphoneWanted && allowed(Manifest.permission.RECORD_AUDIO) else mediaForCall.microphone
-                if (enabled) model.microphone(false)
-                else if (allowed(Manifest.permission.RECORD_AUDIO)) model.microphone(true)
+                if (enabled) model.microphone(false, callId)
+                else if (allowed(Manifest.permission.RECORD_AUDIO)) model.microphone(true, callId)
                 else request("microphone", listOf(Manifest.permission.RECORD_AUDIO))
             }, camera = {
-                if (mediaForCall.camera) model.camera(false)
-                else if (allowed(Manifest.permission.CAMERA)) model.camera(true)
+                if (mediaForCall.camera) model.camera(false, callId)
+                else if (allowed(Manifest.permission.CAMERA)) model.camera(true, callId)
                 else request("camera", listOf(Manifest.permission.CAMERA))
             }, share = {
-                if (mediaForCall.sharing) engine.stopScreen()
-                else if (projectionTarget == null && mediaForCall.phase == CallPhase.CONNECTED && session.ownsMedia) {
+                if (callId != null && mediaForCall.sharing) engine.stopScreen(mediaForCall.conferenceId, callId)
+                else if (callId != null && projectionTarget == null && mediaForCall.phase == CallPhase.CONNECTED && session.ownsMedia) {
                     projectionTarget = callId
                     projection.launch(context.getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
                 }
-            }, end = model::end, accept = {
+            }, end = { model.end(callId) }, accept = {
                 val needed = buildList {
                     if (session.microphoneWanted && !allowed(Manifest.permission.RECORD_AUDIO)) add(Manifest.permission.RECORD_AUDIO)
                     if (session.cameraWanted && !allowed(Manifest.permission.CAMERA)) add(Manifest.permission.CAMERA)
                 }
-                if (needed.isEmpty()) model.accept(session.microphoneWanted, session.cameraWanted)
+                if (needed.isEmpty()) model.accept(session.microphoneWanted, session.cameraWanted, callId)
                 else request("accept", needed)
-            }, decline = model::decline, switchCamera = engine::switchCamera))
+            }, decline = { model.decline(callId) }, switchCamera = {
+                if (callId != null && mediaForCall.camera) engine.switchCamera(expectedDirectCallId = callId)
+            }), localMicrophoneLevel = engine.localMicrophoneLevel)
     if (session.uncertain && !session.busy) AlertDialog(onDismissRequest = model::minimize,
         title = { Text("Результат вызова не подтверждён") },
         text = { Text("Сервер мог уже создать звонок. Повторная проверка использует тот же запрос и не создаёт второй вызов.") },

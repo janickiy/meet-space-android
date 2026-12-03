@@ -6,6 +6,8 @@ import com.meetspace.core.model.ProfileBioValidation
 import com.meetspace.core.model.ServerProfile
 import com.meetspace.core.model.ThemeMode
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -31,6 +33,7 @@ import org.junit.Test
 class FoundationRepositoryTest {
     private lateinit var server: MockWebServer
     private lateinit var serverCertificates: HandshakeCertificates
+    private lateinit var clientCertificates: HandshakeCertificates
     private lateinit var api: MeetSpaceApi
     private lateinit var origin: String
     private lateinit var preferences: MemoryProfileStore
@@ -40,7 +43,7 @@ class FoundationRepositoryTest {
     @Before fun setup() {
         val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
         serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
-        val clientCertificates = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+        clientCertificates = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
         server = MockWebServer().apply {
             useHttps(serverCertificates.sslSocketFactory(), false)
             start()
@@ -55,6 +58,19 @@ class FoundationRepositoryTest {
     }
 
     @After fun cleanup() { server.shutdown() }
+
+    @Test fun `TLS verifies both trust and hostname for the selected server`() = runBlocking {
+        val platformTrust = DefaultFoundationRepository(preferences, credentials, MeetSpaceApi())
+        assertEquals(FailureKind.TLS, failure { platformTrust.addServer(origin) }.kind)
+        val differentHost = server.url("/").newBuilder().host("127.0.0.1").build().toString().removeSuffix("/")
+        assertEquals(FailureKind.TLS, failure { repository.addServer(differentHost) }.kind)
+        assertTrue(preferences.value.profiles.isEmpty())
+        assertEquals(0, server.requestCount)
+
+        enqueueVersion()
+        assertEquals(origin, repository.addServer(origin).origin)
+        assertEquals(1, server.requestCount)
+    }
 
     @Test fun `registration creates account then obtains a real isolated session`() = runBlocking {
         enqueueVersion(); repository.addServer(origin)
@@ -87,6 +103,43 @@ class FoundationRepositoryTest {
         assertEquals(2, server.requestCount)
         assertNull(repository.state.value.session)
         assertTrue(credentials.values.isEmpty())
+    }
+
+    @Test fun `registration requiring email verification skips automatic login`() = runBlocking {
+        enqueueVersion()
+        repository.addServer(origin)
+        take()
+        server.enqueue(json(ME.replace("\"isAdmin\":false", "\"isAdmin\":false,\"emailVerificationRequired\":true"), 201))
+        server.enqueue(json("{}", 403))
+
+        val result = repository.register("Test", "test@example.com", "synthetic-password")
+
+        assertEquals("$AUTH_PATH/register", take().path)
+        assertEquals(2, server.requestCount)
+        assertFalse(result.signedIn)
+        assertNull(result.signInFailure)
+        assertNull(repository.state.value.session)
+        assertTrue(credentials.values.isEmpty())
+    }
+
+    @Test fun `adding account awaiting email verification keeps the current session`() = runBlocking {
+        connectAndLogin()
+        repeat(4) { take() }
+        val before = repository.state.value
+        enqueueVersion()
+        server.enqueue(json(ME.replace("user-a", "user-b").replace("test@example.com", "other@example.com")
+            .replace("\"isAdmin\":false", "\"isAdmin\":false,\"emailVerificationRequired\":true"), 201))
+        server.enqueue(json("{}", 403))
+
+        val result = repository.addAccount(origin, "other@example.com", "synthetic-password", "Other")
+
+        assertFalse(result.signedIn)
+        assertEquals("user-b", result.user.id)
+        assertEquals(before, repository.state.value)
+        assertEquals("first-cookie", credentials.values.values.single().value)
+        assertEquals("/version", take().path)
+        assertEquals("$AUTH_PATH/register", take().path)
+        assertEquals(6, server.requestCount)
     }
 
     @Test fun `created account is distinguished from a failed follow-up login`() = runBlocking {
@@ -447,6 +500,20 @@ class FoundationRepositoryTest {
         assertNull(preferences.value.profiles.single().accountId)
     }
 
+    @Test fun `logout can revoke a credential after restart before restoring the session`() = runBlocking {
+        connectAndLogin()
+        repeat(4) { take() }
+        val restarted = newRepository()
+        server.enqueue(json("""{"status":"success"}"""))
+        assertTrue(restarted.logout().remoteConfirmed)
+        val logoutRequest = take()
+        assertEquals("$AUTH_PATH/logout", logoutRequest.path)
+        assertTrue(logoutRequest.getHeader("Cookie") != null)
+        assertNull(logoutRequest.getHeader("Authorization"))
+        assertTrue(credentials.values.isEmpty())
+        assertNull(preferences.value.profiles.single().accountId)
+    }
+
     @Test fun `logout stores a durable marker even when deleting ciphertext fails`() = runBlocking {
         connectAndLogin()
         credentials.failDelete = true
@@ -797,6 +864,137 @@ class FoundationRepositoryTest {
         assertTrue(credentials.values.isEmpty())
     }
 
+    @Test fun `concurrent reads share one refresh and use the rotated token`() = runBlocking {
+        connectAndLogin()
+        repeat(4) { take() }
+        server.enqueue(json("{}", 401))
+        enqueueLogin("rotated-access", "rotated-cookie")
+        repeat(8) { server.enqueue(json("""{"status":"success","items":[]}""")) }
+        val reads = List(8) { async(start = CoroutineStart.UNDISPATCHED) { repository.folders() } }
+        reads.forEach { assertTrue(it.await().isEmpty()) }
+        assertEquals("Bearer first-access", take().getHeader("Authorization"))
+        assertEquals("$AUTH_PATH/refresh", take().path)
+        repeat(8) { assertEquals("Bearer rotated-access", take().getHeader("Authorization")) }
+        assertEquals(14, server.requestCount)
+    }
+
+    @Test fun `cancellation after refresh commits the rotated session without replaying the read`() = runBlocking {
+        connectAndLogin()
+        val writing = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        credentials.beforeWrite = { writing.complete(Unit); resume.await() }
+        server.enqueue(json("{}", 401))
+        enqueueLogin("rotated-access", "rotated-cookie")
+        val read = async { repository.folders() }
+        try {
+            withTimeout(5_000) { writing.await() }
+            read.cancel()
+        } finally {
+            resume.complete(Unit)
+            read.cancelAndJoin()
+        }
+        assertTrue(read.isCancelled)
+        assertEquals("rotated-cookie", credentials.values.values.single().value)
+        assertEquals(6, server.requestCount)
+        server.enqueue(json("{}", 403))
+        assertEquals(FailureKind.FORBIDDEN, failure { repository.folders() }.kind)
+        repeat(6) { take() }
+        assertEquals("Bearer rotated-access", take().getHeader("Authorization"))
+    }
+
+    @Test fun `queued actions stay bound to the session that submitted them`() = runBlocking {
+        connectAndLogin()
+        enqueueLogin("next-access", "next-cookie", "user-b")
+        server.enqueue(json(ME.replace("user-a", "user-b")))
+        enqueueCapabilities()
+        repeat(4) { server.enqueue(json("{}", 403)) }
+        // Each call reaches the locked repository before the login can resume on this thread.
+        val login = async(start = CoroutineStart.UNDISPATCHED) {
+            repository.login("other@example.com", "synthetic-password")
+        }
+        val queued = listOf<suspend () -> Any?>(
+            { repository.updateDisplayName("Previous account") },
+            { repository.folders() },
+            { repository.deleteAccount("synthetic-password") },
+            { repository.logout() },
+        ).map { action -> async(start = CoroutineStart.UNDISPATCHED) {
+            try { action(); null } catch (failure: AppFailure) { failure.kind }
+        } }
+        login.await()
+        val outcomes = queued.map { it.await() }
+        assertEquals(7, server.requestCount)
+        assertEquals(List(4) { FailureKind.CONFLICT }, outcomes)
+        assertEquals("user-b", repository.state.value.session?.user?.id)
+    }
+
+    @Test fun `a request from the previous login is stale even for the same account`() = runBlocking {
+        connectAndLogin()
+        enqueueLogin("next-access", "next-cookie"); enqueueMe(); enqueueCapabilities()
+        server.enqueue(json("{}", 403))
+        val login = async(start = CoroutineStart.UNDISPATCHED) {
+            repository.login("test@example.com", "synthetic-password")
+        }
+        val queued = async(start = CoroutineStart.UNDISPATCHED) {
+            failure { repository.updateDisplayName("Old draft") }
+        }
+        login.await()
+        assertEquals(FailureKind.CONFLICT, queued.await().kind)
+        assertEquals(7, server.requestCount)
+    }
+
+    @Test fun `service unavailable with immediate retry cannot replay a profile change`() = runBlocking {
+        connectAndLogin()
+        server.enqueue(json("{}", 503).setHeader("Retry-After", "0"))
+        server.enqueue(json("{}", 503))
+        val result = failure { repository.updateDisplayName("New name") }
+        assertEquals(FailureKind.UNAVAILABLE, result.kind)
+        assertEquals(5, server.requestCount)
+    }
+
+    @Test fun `service unavailable cannot replay registration or a file upload`() = runBlocking {
+        enqueueVersion(); repository.addServer(origin)
+        repeat(4) { server.enqueue(json("{}", 503).setHeader("Retry-After", "0")) }
+        val register = failure { repository.register("Test", "test@example.com", "synthetic-password") }
+        assertEquals(FailureKind.UNAVAILABLE, register.kind)
+        val upload = try {
+            api.upload(origin, listOf("upload"), "synthetic", byteArrayOf(1))
+            error("Expected rejection")
+        } catch (failure: HttpFailure) { failure.statusCode }
+        assertEquals(503, upload)
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test fun `too many requests is final and retains the session`() = runBlocking {
+        connectAndLogin()
+        server.enqueue(json("{}", 429).setHeader("Retry-After", "0"))
+        assertEquals(FailureKind.RATE_LIMITED, failure { repository.folders() }.kind)
+        assertEquals(5, server.requestCount)
+        assertNotNull(repository.state.value.session)
+    }
+
+    @Test fun `a call deadline is a timeout and does not consume the next response`() = runBlocking {
+        val trust = clientCertificates
+        val short = MeetSpaceApi(OkHttpClient.Builder().sslSocketFactory(trust.sslSocketFactory(), trust.trustManager)
+            .callTimeout(500, TimeUnit.MILLISECONDS).build())
+        repository = DefaultFoundationRepository(preferences, credentials, short)
+        server.enqueue(json(VERSION).setHeadersDelay(2, TimeUnit.SECONDS))
+        enqueueVersion()
+        val result = failure { repository.addServer(origin) }
+        assertEquals(FailureKind.TIMEOUT, result.kind)
+        repository = newRepository()
+        assertEquals(origin, repository.addServer(origin).origin)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun `malformed signaling ticket is a final contract error`() = runBlocking {
+        connectAndLogin()
+        server.enqueue(json("{}"))
+        server.enqueue(json("{"))
+        val result = failure { repository.openCall("00000000-0000-4000-8000-000000000001") }
+        assertEquals(FailureKind.INVALID_RESPONSE, result.kind)
+        assertEquals(6, server.requestCount)
+    }
+
     private fun newRepository() = DefaultFoundationRepository(preferences, credentials, api)
     private suspend fun connectAndLogin(bio: String? = null) {
         enqueueVersion(); repository.addServer(origin)
@@ -842,8 +1040,12 @@ private class MemoryProfileStore : ProfileStore {
 private class MemoryCredentialStore : CredentialStore {
     val values = mutableMapOf<SessionScope, StoredCredential>()
     var failDelete = false
+    var beforeWrite: suspend () -> Unit = {}
     override suspend fun read(scope: SessionScope) = values[scope]
-    override suspend fun write(scope: SessionScope, credential: StoredCredential) { values[scope] = credential }
+    override suspend fun write(scope: SessionScope, credential: StoredCredential) {
+        beforeWrite()
+        values[scope] = credential
+    }
     override suspend fun delete(scope: SessionScope) {
         if (failDelete) throw storageFailure()
         values.remove(scope)

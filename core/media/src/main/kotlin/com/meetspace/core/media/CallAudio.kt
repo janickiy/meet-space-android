@@ -6,36 +6,85 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 
+/** Android dispatches focus events on the main looper, independently of the call actor. */
+internal class CallFocusCallbacks(private val onLost: () -> Unit) {
+    @Volatile private var active: AudioManager.OnAudioFocusChangeListener? = null
+
+    fun open(): AudioManager.OnAudioFocusChangeListener = object : AudioManager.OnAudioFocusChangeListener {
+        override fun onAudioFocusChange(change: Int) {
+            if (active === this && change < 0) onLost()
+        }
+    }.also { active = it }
+
+    fun close() { active = null }
+}
+
+/** Own at most one SCO request. The system's routing flag alone does not imply ownership. */
+internal class LegacySco(private val start: () -> Unit, private val stop: () -> Unit) {
+    private var requested = false
+
+    fun request(enable: Boolean) {
+        if (requested == enable) return
+        if (enable) {
+            start()
+            requested = true
+        } else {
+            requested = false
+            stop()
+        }
+    }
+}
+
 @Suppress("DEPRECATION")
-internal class CallAudio(private val context: Context, private val onChanged: (List<AudioRoute>) -> Unit, private val onFocusLost: () -> Unit) {
+internal class CallAudio(private val context: Context, private val onChanged: (List<AudioRoute>) -> Unit, onFocusLost: () -> Unit) {
     private val manager = context.getSystemService(AudioManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
-    @Volatile private var started = false
+    private val callbacks = CallFocusCallbacks(onFocusLost)
+    @Volatile private var focus: AudioFocusRequest? = null
+    private val sco = LegacySco({ manager.startBluetoothSco() }, { manager.stopBluetoothSco() })
+    private var previousSco = false
+    private var legacyRouteChanged = false
     private var previousMode = AudioManager.MODE_NORMAL
     private var previousSpeaker = false
-    private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-        .setOnAudioFocusChangeListener({ if (it < 0) onFocusLost() }, handler).build()
     private val callback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = refresh()
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = refresh()
     }
     private val communicationListener = if (Build.VERSION.SDK_INT >= 31) AudioManager.OnCommunicationDeviceChangedListener { refresh() } else null
     fun start() {
-        if (started) return
-        previousMode = manager.mode; previousSpeaker = manager.isSpeakerphoneOn
-        if (manager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) throw IllegalStateException("Аудиофокус недоступен")
-        started = true
-        manager.mode = AudioManager.MODE_IN_COMMUNICATION
-        manager.registerAudioDeviceCallback(callback, handler)
-        if (Build.VERSION.SDK_INT >= 31) manager.addOnCommunicationDeviceChangedListener(context.mainExecutor, communicationListener!!)
-        refresh()
+        if (focus != null) return
+        previousMode = manager.mode
+        if (Build.VERSION.SDK_INT < 31) {
+            previousSpeaker = manager.isSpeakerphoneOn
+            previousSco = manager.isBluetoothScoOn
+        }
+        try {
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setOnAudioFocusChangeListener(callbacks.open(), handler).build()
+            check(manager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { "Аудиофокус недоступен" }
+            focus = request
+            manager.mode = AudioManager.MODE_IN_COMMUNICATION
+            manager.registerAudioDeviceCallback(callback, handler)
+            if (Build.VERSION.SDK_INT >= 31) manager.addOnCommunicationDeviceChangedListener(context.mainExecutor, communicationListener!!)
+            refresh()
+        } catch (error: Exception) {
+            close()
+            throw error
+        }
     }
+
     fun refresh() {
-        if (!started) return
+        val request = focus ?: return
         val routes = runCatching {
             val devices = if (Build.VERSION.SDK_INT >= 31) manager.availableCommunicationDevices else manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
-            val selected = if (Build.VERSION.SDK_INT >= 31) manager.communicationDevice?.id else null
+            val selected = when {
+                Build.VERSION.SDK_INT >= 31 -> manager.communicationDevice?.id
+                manager.isBluetoothScoOn -> devices.singleOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }?.id
+                manager.isSpeakerphoneOn -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }?.id
+                else -> null
+            }
             devices.mapNotNull { device ->
                 val name = when (device.type) {
                     AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Динамик"
@@ -44,39 +93,54 @@ internal class CallAudio(private val context: Context, private val onChanged: (L
                     AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_HEARING_AID -> "Bluetooth"
                     else -> null
                 } ?: return@mapNotNull null
-                AudioRoute(device.id, name, selected == device.id || selected == null && device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER && manager.isSpeakerphoneOn)
+                AudioRoute(device.id, name, selected == device.id)
             }
         }.getOrDefault(emptyList())
-        onChanged(routes)
+        if (focus === request) onChanged(routes)
     }
     fun select(id: Int): Boolean = runCatching {
-        if (!started) return false
+        if (focus == null) return false
         if (Build.VERSION.SDK_INT >= 31) {
             val device = manager.availableCommunicationDevices.firstOrNull { it.id == id } ?: return false
             manager.setCommunicationDevice(device).also { refresh() }
         } else {
             val device = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.id == id } ?: return false
-            manager.isSpeakerphoneOn = device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-            if (device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) { manager.startBluetoothSco(); manager.isBluetoothScoOn = true }
-            else { manager.stopBluetoothSco(); manager.isBluetoothScoOn = false }
+            selectLegacy(device.type)
             refresh(); true
         }
     }.getOrDefault(false)
+    private fun selectLegacy(type: Int?) {
+        legacyRouteChanged = true
+        val bluetooth = type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        manager.isSpeakerphoneOn = type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        sco.request(bluetooth)
+        manager.isBluetoothScoOn = bluetooth
+    }
+
     fun useDefault() {
-        if (!started) return
+        if (focus == null) return
         runCatching {
             if (Build.VERSION.SDK_INT >= 31) manager.clearCommunicationDevice()
-            else { manager.stopBluetoothSco(); manager.isBluetoothScoOn = false; manager.isSpeakerphoneOn = false }
+            else selectLegacy(null)
         }
         refresh()
     }
     fun close() {
-        if (!started) return
-        started = false
+        callbacks.close()
+        val request = focus ?: return
+        focus = null
         runCatching { manager.unregisterAudioDeviceCallback(callback) }
         if (Build.VERSION.SDK_INT >= 31) runCatching { manager.removeOnCommunicationDeviceChangedListener(communicationListener!!) }
-        runCatching { if (Build.VERSION.SDK_INT >= 31) manager.clearCommunicationDevice() else { manager.stopBluetoothSco(); manager.isBluetoothScoOn = false } }
-        runCatching { manager.isSpeakerphoneOn = previousSpeaker; manager.mode = previousMode; manager.abandonAudioFocusRequest(focus) }
+        // Route restoration may be rejected independently of releasing our focus request.
+        if (Build.VERSION.SDK_INT >= 31) runCatching { manager.clearCommunicationDevice() }
+        else if (legacyRouteChanged) {
+            legacyRouteChanged = false
+            runCatching { sco.request(false) }
+            runCatching { manager.isBluetoothScoOn = previousSco }
+            runCatching { manager.isSpeakerphoneOn = previousSpeaker }
+        }
+        runCatching { manager.mode = previousMode }
+        runCatching { manager.abandonAudioFocusRequest(request) }
         onChanged(emptyList())
     }
 }

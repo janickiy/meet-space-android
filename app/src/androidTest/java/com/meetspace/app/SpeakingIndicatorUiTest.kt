@@ -98,9 +98,10 @@ class SpeakingIndicatorUiTest {
     @OptIn(ExperimentalTestApi::class)
     @Test fun remoteVoicePulsesTheMicrophoneAndTileInGalleryAndSpeakerView() {
         var state by mutableStateOf(call)
+        val levels = mutableStateOf<Map<String, Float>>(emptyMap())
         compose.setContent {
             DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(1194.dp, 834.dp))) {
-                MeetSpaceTheme { CallScreen(state) }
+                MeetSpaceTheme { CallScreen(state, microphoneLevels = levels) }
             }
         }
         val tileTag = "call-participant-peer"
@@ -110,7 +111,8 @@ class SpeakingIndicatorUiTest {
             return color.green - maxOf(color.red, color.blue)
         }
         fun volume(rms: Float) = compose.runOnIdle {
-            state = state.copy(activeSpeakerIds = setOf("peer"), microphoneLevels = mapOf("peer" to rms))
+            state = state.copy(activeSpeakerIds = setOf("peer"))
+            levels.value = mapOf("peer" to rms)
         }
 
         compose.onNodeWithTag("call-layout-gallery").assertIsSelected()
@@ -130,11 +132,16 @@ class SpeakingIndicatorUiTest {
         compose.onNode(hasTestTag(tileTag) and hasAnyAncestor(hasTestTag("call-featured-video")), useUnmergedTree = true)
             .assertIsDisplayed()
         assertTrue(meter(micTag).count > 0)
-        assertTrue(borderGreen() > quietBorder + .03f)
+        val loudSpeakerBorder = borderGreen()
+        assertTrue(loudSpeakerBorder > quietBorder + .03f)
         volume(0f)
         speaking(tileTag, true) // The speaker hold may continue while the visual meters are idle.
         assertEquals(0, meter(micTag).count)
-        assertEquals(idleBorder, borderGreen(), .02f)
+        assertTrue(loudSpeakerBorder > borderGreen() + .03f)
+        // Mute clears the speaking background as well as the peak.
+        compose.runOnIdle { state = state.copy(activeSpeakerIds = emptySet()) }
+        speaking(tileTag, false)
+        val idleSpeakerBorder = borderGreen()
 
         volume(.25f)
         assertTrue(meter(micTag).count > 0)
@@ -144,7 +151,32 @@ class SpeakingIndicatorUiTest {
         speaking(tileTag, false)
         compose.onNodeWithTag(micTag, useUnmergedTree = true).assertContentDescriptionEquals("Без звука")
         assertEquals(0, meter(micTag).count)
-        assertEquals(idleBorder, borderGreen(), .02f)
+        assertEquals(idleSpeakerBorder, borderGreen(), .02f)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun speakerSelectionUsesCurrentPeaksBeforeTheMeterCollectorStarts() {
+        var state by mutableStateOf(call.copy(activeSpeakerIds = setOf("self", "peer")))
+        val levels = mutableStateOf<Map<String, Float>>(emptyMap())
+        compose.setContent {
+            CallTestViewport(DpSize(390.dp, 844.dp)) {
+                MeetSpaceTheme {
+                    CallScreen(state, microphoneLevels = levels, latestMicrophoneLevels = {
+                        mapOf("self" to .25f, "peer" to .04f)
+                    })
+                }
+            }
+        }
+        fun featured(id: String) = compose.onNode(
+            hasTestTag("call-participant-$id") and hasAnyAncestor(hasTestTag("call-featured-video")),
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+
+        featured("self")
+        compose.runOnIdle { levels.value = mapOf("self" to .04f, "peer" to .32f) }
+        featured("self")
+        compose.runOnIdle { state = state.copy(activeSpeakerIds = setOf("peer")) }
+        featured("peer")
     }
 
     @Test fun personalCallSeparatesLocalAndRemoteSpeechAndResetsItsGreenBackground() {
@@ -253,7 +285,7 @@ class SpeakingIndicatorUiTest {
     }
     private fun tileColor(tag: String, expected: Color) {
         val pixels = compose.onNodeWithTag(tag).captureToImage().toPixelMap()
-        colorEquals(expected, pixels[(pixels.width * .15f).toInt(), (pixels.height * .15f).toInt()])
+        colorEquals(expected, pixels[(pixels.width * .25f).toInt(), (pixels.height * .28f).toInt()])
     }
     private fun colorEquals(expected: Color, actual: Color) {
         assertEquals(expected.red, actual.red, .01f); assertEquals(expected.green, actual.green, .01f); assertEquals(expected.blue, actual.blue, .01f)

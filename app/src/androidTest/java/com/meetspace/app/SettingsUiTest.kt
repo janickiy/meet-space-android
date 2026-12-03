@@ -57,6 +57,8 @@ class SettingsUiTest {
         }
         compose.onNodeWithTag("settings-privacy").performScrollTo().performClick()
         compose.onNodeWithTag("settings-privacy-content").assertExists()
+        compose.onNodeWithText("Неотправленные сообщения сохраняются на устройстве в зашифрованном виде.", substring = true)
+            .performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Скачанные вами файлы остаются", substring = true).performScrollTo().assertIsDisplayed()
         val bitmap = compose.onNodeWithTag("settings-privacy-content").captureToImage().asAndroidBitmap()
         File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "stage08-settings-privacy-dark-large-font.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }

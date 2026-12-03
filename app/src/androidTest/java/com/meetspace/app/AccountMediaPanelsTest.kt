@@ -103,6 +103,27 @@ class AccountMediaPanelsTest {
         compose.onNodeWithTag("account-mic-test-status").assertTextEquals("Проверка остановлена.")
     }
 
+    @Test fun rejectedInputReleasesThePartiallyStartedMicrophoneProbe() {
+        requireHardwareOptIn(Manifest.permission.RECORD_AUDIO)
+        compose.runOnIdle {
+            val probe = AccountAudioProbe(compose.activity.applicationContext)
+            try {
+                // Reject the route after AudioRecord and the optional noise effect have been created.
+                probe.microphone(Int.MIN_VALUE)
+                assertNull(probe.kind)
+                assertTrue(probe.status.startsWith("Микрофон недоступен"))
+                for (name in listOf("recorder", "noiseEffect")) {
+                    val field = AccountAudioProbe::class.java.getDeclaredField(name).apply { isAccessible = true }
+                    assertNull("Probe still owns $name", field.get(probe))
+                }
+                probe.microphone(null)
+                assertEquals(AudioProbeKind.MICROPHONE, probe.kind)
+            } finally {
+                probe.close()
+            }
+        }
+    }
+
     @Test fun realCameraProducesFramesStopsAndCanBeOpenedAgain() {
         requireHardwareOptIn(Manifest.permission.CAMERA)
         assumeTrue(compose.activity.getSystemService(CameraManager::class.java).cameraIdList.isNotEmpty())

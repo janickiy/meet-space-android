@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -63,13 +64,15 @@ internal fun CallCameraGallery(
     height: Dp,
     wide: Boolean,
     shortLandscape: Boolean,
+    landscapeViewport: Boolean,
     pin: (String) -> Unit,
     localMicrophoneLevel: StateFlow<Float>?,
+    microphoneLevels: State<Map<String, Float>>?,
 ) {
     if (tiles.isEmpty()) return
-    // A tablet can remain "wide" after rotation. Choose the arrangement from the
-    // actual stage, including the space left beside an open participant/chat panel.
-    val portraitStage = height > width
+    // Keep portrait tiles stacked when headers and controls reduce the stage height.
+    // A tall stage beside an open panel can also use the portrait arrangement.
+    val portraitStage = height > width || (!landscapeViewport && height >= 120.dp)
     val largeStage = wide && !portraitStage && width >= 960.dp
     val columns = when {
         tiles.size == 1 -> 1
@@ -106,7 +109,7 @@ internal fun CallCameraGallery(
                         key(tile.id) {
                             VideoTile(tile, state, phone = !wide, Modifier.width(tileWidth).height(tileHeight),
                                 gallery = true, fitVideo = true, onSelect = { pin(tile.id) },
-                                liveLevel = localMicrophoneLevel.takeIf { tile.id == "self" })
+                                liveLevel = localMicrophoneLevel.takeIf { tile.id == "self" }, microphoneLevels = microphoneLevels)
                         }
                     }
                 }
@@ -128,6 +131,7 @@ internal fun CallCameraSpeaker(
     pin: (String) -> Unit,
     unpin: (() -> Unit)?,
     localMicrophoneLevel: StateFlow<Float>?,
+    microphoneLevels: State<Map<String, Float>>?,
 ) {
     val tileGap = if (wide) 10.dp else 7.dp
     val peer = others.singleOrNull()
@@ -136,18 +140,20 @@ internal fun CallCameraSpeaker(
         // leaves too little height for two useful rows.
         val sideBySide = width > height && (landscapeViewport || height < 120.dp)
         CallSpeakerPair(state, featured, peer, width, height, tileGap, wide,
-            sideBySide, pin, unpin, localMicrophoneLevel)
+            sideBySide, pin, unpin, localMicrophoneLevel, microphoneLevels)
         return
     }
     val showRail = others.isNotEmpty()
-    if (shortLandscape) {
+    // Insets can put a wide tablet below the compact toolbar breakpoint.
+    // Keep the fitted 16:9 stack while there is room for the video and rail.
+    if (shortLandscape && (!wide || height < 120.dp)) {
         val railWidth = if (showRail) (width - tileGap) / 3 else 0.dp
         val controlsHeight = if (others.size > 1 && height >= 106.dp) 30.dp else 0.dp
         Row(Modifier.fillMaxSize().testTag("call-grid"), horizontalArrangement = Arrangement.spacedBy(tileGap),
             verticalAlignment = Alignment.CenterVertically) {
-            CallFeaturedParticipant(state, featured, wide, unpin, localMicrophoneLevel, Modifier.weight(1f).fillMaxHeight())
+            CallFeaturedParticipant(state, featured, wide, unpin, localMicrophoneLevel, microphoneLevels, Modifier.weight(1f).fillMaxHeight())
             if (railWidth > 0.dp) CallSpeakerRail(state, others, railWidth, height - controlsHeight, slots = 1,
-                tileGap, controlsHeight > 0.dp, wide, pin, localMicrophoneLevel)
+                tileGap, controlsHeight > 0.dp, wide, pin, localMicrophoneLevel, microphoneLevels)
         }
         return
     }
@@ -168,12 +174,12 @@ internal fun CallCameraSpeaker(
     Column(Modifier.fillMaxSize().testTag("call-grid"), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center) {
         if (frameWidth > 0.dp) {
-            CallFeaturedParticipant(state, featured, wide, unpin, localMicrophoneLevel,
+            CallFeaturedParticipant(state, featured, wide, unpin, localMicrophoneLevel, microphoneLevels,
                 Modifier.width(frameWidth).aspectRatio(CameraAspect))
         }
         if (showRail && thumbnailHeight > 0.dp) {
             Spacer(Modifier.height(stackGap))
-            CallSpeakerRail(state, others, frameWidth, thumbnailHeight, slots, tileGap, pageDots, wide, pin, localMicrophoneLevel)
+            CallSpeakerRail(state, others, frameWidth, thumbnailHeight, slots, tileGap, pageDots, wide, pin, localMicrophoneLevel, microphoneLevels)
         }
     }
 }
@@ -181,7 +187,8 @@ internal fun CallCameraSpeaker(
 @Composable
 private fun CallSpeakerPair(state: CallState, featured: VideoTileItem, peer: VideoTileItem,
     width: Dp, height: Dp, gap: Dp, wide: Boolean, sideBySide: Boolean,
-    pin: (String) -> Unit, unpin: (() -> Unit)?, localMicrophoneLevel: StateFlow<Float>?) {
+    pin: (String) -> Unit, unpin: (() -> Unit)?, localMicrophoneLevel: StateFlow<Float>?,
+    microphoneLevels: State<Map<String, Float>>?) {
     // Use integral pixel bounds for both tiles, including the gap, to avoid clipping the second tile.
     val tileWidth = if (sideBySide) with(LocalDensity.current) { ((width.roundToPx() - gap.roundToPx()) / 2).toDp() } else width
     val availableHeight = if (sideBySide) height else with(LocalDensity.current) { ((height.roundToPx() - gap.roundToPx()) / 2).toDp() }
@@ -189,9 +196,9 @@ private fun CallSpeakerPair(state: CallState, featured: VideoTileItem, peer: Vid
     if (tileWidth <= 0.dp || tileHeight <= 0.dp) return
     val tile = Modifier.width(tileWidth).height(tileHeight)
     val tiles: @Composable () -> Unit = {
-        CallFeaturedParticipant(state, featured, wide, unpin, localMicrophoneLevel, tile)
+        CallFeaturedParticipant(state, featured, wide, unpin, localMicrophoneLevel, microphoneLevels, tile)
         VideoTile(peer, state, phone = !wide, tile, fillStage = true, fitVideo = true,
-            liveLevel = localMicrophoneLevel.takeIf { peer.id == "self" }, onSelect = { pin(peer.id) })
+            liveLevel = localMicrophoneLevel.takeIf { peer.id == "self" }, microphoneLevels = microphoneLevels, onSelect = { pin(peer.id) })
     }
     Box(Modifier.fillMaxSize().testTag("call-grid"), contentAlignment = Alignment.Center) {
         if (sideBySide) Row(horizontalArrangement = Arrangement.spacedBy(gap)) { tiles() }
@@ -201,10 +208,10 @@ private fun CallSpeakerPair(state: CallState, featured: VideoTileItem, peer: Vid
 
 @Composable
 private fun CallFeaturedParticipant(state: CallState, featured: VideoTileItem, wide: Boolean, unpin: (() -> Unit)?,
-    localMicrophoneLevel: StateFlow<Float>?, modifier: Modifier) {
+    localMicrophoneLevel: StateFlow<Float>?, microphoneLevels: State<Map<String, Float>>?, modifier: Modifier) {
     Box(modifier.testTag("call-featured-video")) {
         VideoTile(featured, state, phone = !wide, Modifier.matchParentSize(), fillStage = true, fitVideo = true,
-            liveLevel = localMicrophoneLevel.takeIf { featured.id == "self" })
+            liveLevel = localMicrophoneLevel.takeIf { featured.id == "self" }, microphoneLevels = microphoneLevels)
         if (unpin != null || state.isSpeaking(featured.participantId)) {
             CallSpeakerBadge(unpin, Modifier.align(Alignment.TopStart).padding(10.dp))
         }
@@ -213,7 +220,7 @@ private fun CallFeaturedParticipant(state: CallState, featured: VideoTileItem, w
 
 @Composable
 private fun CallSpeakerRail(state: CallState, others: List<VideoTileItem>, width: Dp, height: Dp, slots: Int, tileGap: Dp,
-    pageDots: Boolean, wide: Boolean, pin: (String) -> Unit, localMicrophoneLevel: StateFlow<Float>?) {
+    pageDots: Boolean, wide: Boolean, pin: (String) -> Unit, localMicrophoneLevel: StateFlow<Float>?, microphoneLevels: State<Map<String, Float>>?) {
     val pages = (others.size + slots - 1) / slots
     val thumbnailWidth = (width - tileGap * (slots - 1)) / slots
     if (thumbnailWidth <= 0.dp || height <= 0.dp) return
@@ -229,7 +236,7 @@ private fun CallSpeakerRail(state: CallState, others: List<VideoTileItem>, width
                     key(tile.id) {
                         VideoTile(tile, state, phone = !wide, Modifier.width(thumbnailWidth).height(height),
                             compact = true, fitVideo = true, onSelect = { pin(tile.id) },
-                            liveLevel = localMicrophoneLevel.takeIf { tile.id == "self" })
+                            liveLevel = localMicrophoneLevel.takeIf { tile.id == "self" }, microphoneLevels = microphoneLevels)
                     }
                 }
             }

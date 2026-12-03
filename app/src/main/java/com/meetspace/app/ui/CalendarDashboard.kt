@@ -43,11 +43,18 @@ internal fun CalendarDashboard(state: MeetingsUiState, actions: MeetingsActions,
     var filters by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var viewFilter by remember { mutableStateOf<MeetingsView?>(null) }
-    val feeds = MeetingsView.entries.map { it to (state.calendarFeeds[it] ?: MeetingsLoad()) }
-    val visibleFeeds = feeds.filter { viewFilter == null || it.first == viewFilter }
-    val items = visibleFeeds.flatMap { it.second.data?.items.orEmpty() }.distinctBy { it.id }.sortedBy { it.timelineAt }
-    val selectedItems = items.filter { it.timelineAt.atZone(state.zone).toLocalDate() == state.calendarDay }
-    val weekStart = state.calendarDay.minusDays((state.calendarDay.dayOfWeek.value - 1).toLong())
+    val feeds = remember(state.calendarFeeds) {
+        MeetingsView.entries.map { it to (state.calendarFeeds[it] ?: MeetingsLoad()) }
+    }
+    val visibleFeeds = remember(feeds, viewFilter) { feeds.filter { viewFilter == null || it.first == viewFilter } }
+    val items = remember(visibleFeeds) {
+        visibleFeeds.flatMap { it.second.data?.items.orEmpty() }.distinctBy { it.id }.sortedBy { it.timelineAt }
+    }
+    val zone = state.zone
+    val day = state.calendarDay
+    val itemsByDay = remember(items, zone) { items.groupBy { it.timelineAt.atZone(zone).toLocalDate() } }
+    val hours = remember(itemsByDay, day, zone) { itemsByDay[day].orEmpty().groupBy { it.timelineAt.atZone(zone).hour } }
+    val weekStart = day.minusDays((day.dayOfWeek.value - 1).toLong())
     BoxWithConstraints(modifier.fillMaxSize().testTag("calendar")) {
         val fontScale = LocalDensity.current.fontScale
         val wide = maxWidth >= 780.dp
@@ -81,13 +88,13 @@ internal fun CalendarDashboard(state: MeetingsUiState, actions: MeetingsActions,
             }
             val agenda: @Composable (Modifier) -> Unit = { pane ->
                 Column(pane.testTag("calendar-agenda")) {
-                    CalendarWeekStrip(state.calendarDay, state.zone, items, actions.day, phone)
+                    CalendarWeekStrip(day, zone, itemsByDay.keys, actions.day, phone)
                     Spacer(Modifier.height(if (phone) 20.dp else 24.dp))
                     val daySummary = when {
                         visibleFeeds.any { it.second.loading || it.second.data == null && it.second.error == null } -> "Загрузка…"
                         visibleFeeds.any { it.second.error != null } -> "Не все данные загружены"
-                        selectedItems.isEmpty() -> "Нет встреч"
-                        else -> "Встреч: ${selectedItems.size}"
+                        hours.isEmpty() -> "Нет встреч"
+                        else -> "Встреч: ${itemsByDay[day].orEmpty().size}"
                     }
                     Text(state.calendarDay.format(DateTimeFormatter.ofPattern("d MMMM", Locale.forLanguageTag("ru"))) + " · " + daySummary,
                         modifier = Modifier.semantics { heading() }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
@@ -96,19 +103,18 @@ internal fun CalendarDashboard(state: MeetingsUiState, actions: MeetingsActions,
                         Text(viewLabel(view), style = MaterialTheme.typography.labelMedium)
                         MeetingLoadStatus(load, actions.refreshCalendar)
                     } }
-                    if (selectedItems.isEmpty() && visibleFeeds.all { it.second.data != null && !it.second.loading && it.second.error == null }) {
+                    if (hours.isEmpty() && visibleFeeds.all { it.second.data != null && !it.second.loading && it.second.error == null }) {
                         Text("На загруженных страницах встреч в этот день нет.", Modifier.padding(bottom = 16.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    val hours = selectedItems.map { it.timelineAt.atZone(state.zone).hour }
-                    val firstHour = minOf(9, hours.minOrNull() ?: 9)
-                    val lastHour = maxOf(18, hours.maxOrNull() ?: 18)
+                    val firstHour = minOf(9, hours.keys.minOrNull() ?: 9)
+                    val lastHour = maxOf(18, hours.keys.maxOrNull() ?: 18)
                     for (hour in firstHour..lastHour) {
                         Row(Modifier.fillMaxWidth()) {
                             Text("%02d:00".format(hour), Modifier.width(43.dp * fontScale.coerceAtLeast(1f)).padding(top = 4.dp),
                                 fontSize = 10.sp, lineHeight = 14.sp, maxLines = 1, softWrap = false, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Column(Modifier.weight(1f).heightIn(min = if (phone) 82.dp else 78.dp)) {
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                selectedItems.filter { it.timelineAt.atZone(state.zone).hour == hour }.forEach { meeting ->
+                                hours[hour].orEmpty().forEach { meeting ->
                                     CalendarEvent(meeting, state.zone, actions.open, Modifier.padding(vertical = 6.dp))
                                 }
                             }
@@ -122,7 +128,12 @@ internal fun CalendarDashboard(state: MeetingsUiState, actions: MeetingsActions,
             }
             if (showSide) Row(Modifier.fillMaxWidth().testTag("calendar-wide"), horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.Top) {
                 agenda(Modifier.weight(1f))
-                CalendarSide(items.filter { val date = it.timelineAt.atZone(state.zone).toLocalDate(); date >= weekStart && date < weekStart.plusDays(7) }, state, actions, onZone, Modifier.width(280.dp))
+                val weekItems = remember(itemsByDay, weekStart) {
+                    (0L..6L).flatMap { itemsByDay[weekStart.plusDays(it)].orEmpty().take(5) }
+                        .sortedBy { it.timelineAt }
+                        .take(5)
+                }
+                CalendarSide(weekItems, state, actions, onZone, Modifier.width(280.dp))
             } else {
                 agenda(Modifier.fillMaxWidth().testTag("calendar-compact"))
                 TextButton(onClick = onZone, modifier = Modifier.testTag("meeting-zone")) { Icon(Icons.Outlined.Schedule, null, Modifier.size(16.dp)); Spacer(Modifier.width(8.dp)); Text(state.zone.id, fontSize = 12.sp) }
@@ -132,9 +143,8 @@ internal fun CalendarDashboard(state: MeetingsUiState, actions: MeetingsActions,
 }
 
 @Composable
-private fun CalendarWeekStrip(day: LocalDate, zone: ZoneId, items: List<Meeting>, choose: (LocalDate) -> Unit, phone: Boolean) {
+private fun CalendarWeekStrip(day: LocalDate, zone: ZoneId, eventDays: Set<LocalDate>, choose: (LocalDate) -> Unit, phone: Boolean) {
     val start = day.minusDays((day.dayOfWeek.value - 1).toLong())
-    val eventDays = items.map { it.timelineAt.atZone(zone).toLocalDate() }.toSet()
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val separateControls = maxWidth < 410.dp && LocalDensity.current.fontScale > 1.2f
         val month: @Composable (Modifier) -> Unit = { modifier ->
@@ -199,7 +209,7 @@ private fun CalendarSide(items: List<Meeting>, state: MeetingsUiState, actions: 
             Text("НА ЭТОЙ НЕДЕЛЕ", fontSize = 10.sp, letterSpacing = 1.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text("Хороший ритм", fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
             Text("Все встречи команды в вашем часовом поясе.", fontSize = 12.sp, lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            items.take(5).forEach { meeting ->
+            items.forEach { meeting ->
                 Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { actions.open(meeting.id) }.padding(vertical = 4.dp)) {
                     Text(meeting.title, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Text(meeting.timelineAt.atZone(state.zone).format(DateTimeFormatter.ofPattern("EEE, HH:mm", Locale.forLanguageTag("ru"))), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)

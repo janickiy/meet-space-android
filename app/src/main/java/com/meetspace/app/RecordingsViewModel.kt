@@ -27,6 +27,7 @@ class RecordingsViewModel(
     private var export: ExportRequest? = null
     private var downloading: RecordingAccess? = null
     private val libraryViews = listOf(MeetingsView.PAST, MeetingsView.ACTIVE, MeetingsView.UPCOMING)
+    private val meetingCursors = PageCursorHistory()
     private var libraryCursor: String? = null
     private var libraryCursors = emptySet<String>()
     private var legacyLibrary = false
@@ -81,7 +82,7 @@ class RecordingsViewModel(
         jobs.values.toList().forEach(Job::cancel); jobs.clear(); tickets.clear()
         closePlayback(); downloading?.close(); downloading = null; export = null
         mutableState.value = RecordingsUiState()
-        libraryCursor = null; libraryCursors = emptySet()
+        meetingCursors.clear(); libraryCursor = null; libraryCursors = emptySet()
         legacyLibrary = false; legacyCursors = emptyMap(); legacyCompleted = emptySet(); legacySeen = emptyMap()
     }
     override fun onCleared() { close() }
@@ -210,12 +211,15 @@ class RecordingsViewModel(
         val expectedScope = scope() ?: throw CancellationException("Account unavailable")
         val epoch = generation
         fun visiblePreview(): Boolean {
-            if (!state.value.visible || recording.status !in setOf("ready", "partial_ready") ||
+            val current = state.value
+            if (!current.visible || (recording.status != "ready" && recording.status != "partial_ready") ||
                 file.type != "preview_jpg" || file.mimeType != "image/jpeg" || !file.available) return false
-            val records = state.value.library.meetings.flatMap { it.recordings.data?.items.orEmpty() } +
-                state.value.recordings.data?.items.orEmpty() + listOfNotNull(state.value.detail.data)
-            return records.any { it.id == recording.id && it.conferenceId == recording.conferenceId &&
-                it.status in setOf("ready", "partial_ready") && file in it.files }
+            fun matches(candidate: Recording) = candidate.id == recording.id &&
+                candidate.conferenceId == recording.conferenceId &&
+                (candidate.status == "ready" || candidate.status == "partial_ready") && file in candidate.files
+            return current.detail.data?.let(::matches) == true ||
+                current.recordings.data?.items?.any(::matches) == true ||
+                current.library.meetings.any { it.recordings.data?.items?.any(::matches) == true }
         }
         if (expectedScope != identity || !visiblePreview()) throw CancellationException("Preview no longer visible")
         val access = repository.recordingAccess(recording.conferenceId, recording.id, file.id)
@@ -287,7 +291,7 @@ class RecordingsViewModel(
         request("meetings", { failure -> mutableState.update { it.copy(meetings = failedLoad(old, failure)) } }) {
             val page = meetings.timeline(MeetingsQuery(view = view, cursor = cursor))
             checkCurrent()
-            if (cursor != null && page.nextCursor == cursor) throw AppFailure(FailureKind.INVALID_RESPONSE, "Сервер повторил страницу. Обновите список встреч.")
+            meetingCursors.accept(cursor, page.nextCursor)
             val rows = ((if (append) old.data?.items.orEmpty() else emptyList()) + page.items).associateBy { it.id }.values.toList()
             mutableState.update { it.copy(meetings = RecordingsLoad(MeetingPage(rows, page.nextCursor))) }
         }
@@ -349,6 +353,10 @@ class RecordingsViewModel(
         }) {
             val result = repository.recording(cid, rid); checkCurrent()
             if (result.id != rid || result.conferenceId != cid) throw AppFailure(FailureKind.INVALID_RESPONSE, "Сервер вернул другую запись. Повторите загрузку.")
+            // A refresh can replace a playing file or turn the card into an archive-only one.
+            // The previous lease (including one still being acquired) then loses its owner.
+            val playingFile = playback.value?.access?.file ?: old.data?.media
+            if (!result.playable || result.media != playingFile) closePlayback()
             mutableState.update { it.copy(detail = RecordingsLoad(result)) }
             if (state.value.initialSummary) loadSummary()
         }
@@ -396,6 +404,7 @@ class RecordingsViewModel(
     fun play(recording: Recording, file: RecordingFile) = playAt(recording, file, 0)
     private fun playAt(recording: Recording, file: RecordingFile, atMs: Long) {
         if (!recording.playable || recording.conferenceId != state.value.meetingId || state.value.mediaBusy) return
+        if (state.value.detailId != null && (state.value.detailId != recording.id || state.value.detail.data?.media != file)) return
         closePlayback()
         mutableState.update { it.copy(mediaBusy = true, error = null) }
         request("media", { failure -> mutableState.update { it.copy(mediaBusy = false, error = failure.message) } }) {
@@ -405,7 +414,14 @@ class RecordingsViewModel(
             mutableState.update { it.copy(mediaBusy = false) }
         }
     }
-    fun closePlayback() { mutablePlayback.value?.access?.close(); mutablePlayback.value = null }
+    fun closePlayback() {
+        if (state.value.mediaBusy) {
+            cancel("media")
+            mutableState.update { it.copy(mediaBusy = false) }
+        }
+        mutablePlayback.value?.access?.close()
+        mutablePlayback.value = null
+    }
     fun seek(positionMs: Long) {
         val record = state.value.detail.data ?: return
         val file = record.media ?: return
@@ -415,6 +431,7 @@ class RecordingsViewModel(
         else playAt(record, file, at)
     }
     fun deleteRecording(record: Recording) {
+        if (identity == null || identity != scope()) return
         val s = state.value
         val meeting = s.library.meetings.find { it.meeting.id == record.conferenceId }?.meeting ?: s.meeting.data
         if (s.deleting || record.status !in setOf("ready", "partial_ready", "failed", "cancelled") ||
@@ -422,8 +439,8 @@ class RecordingsViewModel(
         mutableState.update { it.copy(deleting = true, error = null) }
         request("delete-recording", { failure -> mutableState.update { it.copy(deleting = false, error = failure.message) } }) {
             repository.deleteRecording(record.conferenceId, record.id); checkCurrent()
-            closePlayback()
-            if (state.value.detailId == record.id) cancelDetail()
+            val current = state.value
+            if (current.meetingId == record.conferenceId && current.detailId == record.id) closeDetail()
             mutableState.update { current -> current.copy(deleting = false, notice = "Запись удалена.",
                 recordings = current.recordings.copy(data = current.recordings.data?.let { page -> page.copy(items = page.items.filterNot { it.id == record.id }, nextOffset = page.nextOffset?.let { (it - page.items.count { r -> r.id == record.id }).coerceAtLeast(0) }) }),
                 library = current.library.copy(meetings = current.library.meetings.map { row -> row.copy(recordings = row.recordings.copy(data = row.recordings.data?.let { page -> page.copy(items = page.items.filterNot { it.id == record.id }, nextOffset = page.nextOffset?.let { (it - page.items.count { r -> r.id == record.id }).coerceAtLeast(0) }) })) })) }
@@ -458,7 +475,7 @@ class RecordingsViewModel(
         mutableState.update { it.copy(download = RecordingDownloadUi(selected.file.filename, totalBytes = selected.file.sizeBytes), error = null, notice = null) }
         var completed = false
         val epoch = generation; val downloadTicket = (tickets["download"] ?: 0) + 1
-        request("download", { failure -> mutableState.update { it.copy(download = null, error = failure.message) } }, resourceMeetingId = selected.conferenceId) {
+        val job = request("download", { failure -> mutableState.update { it.copy(download = null, error = failure.message) } }, resourceMeetingId = selected.conferenceId) {
             val access = repository.recordingAccess(selected.conferenceId, selected.recordingId, selected.file.id)
             try {
                 checkCurrent(); downloading = access
@@ -475,9 +492,9 @@ class RecordingsViewModel(
                 }
                 checkCurrent(); completed = true; mutableState.update { it.copy(download = null, notice = "Запись сохранена в выбранную папку.") }
             } finally { access.close(); if (downloading === access) downloading = null }
-        }
+        } ?: return false
         // Even cancellation before the coroutine starts must remove the newly created SAF document.
-        jobs["download"]?.invokeOnCompletion { if (!completed) cleanup() }
+        job.invokeOnCompletion { if (!completed) cleanup() }
         return true
     }
     fun cancelDownload() { cancel("download"); downloading?.close(); downloading = null; mutableState.update { it.copy(download = null, notice = "Скачивание отменено.") } }
@@ -501,13 +518,17 @@ class RecordingsViewModel(
         (error as? RecordingReadException)?.message ?: "Не удалось выполнить действие. Попробуйте ещё раз.")
     private fun scope(): String? = foundation.state.value.let { s -> s.selectedProfile?.let { p -> s.session?.user?.let { "${p.id}|${p.origin}|${it.id}" } } }
     private fun cancel(key: String) { tickets[key] = (tickets[key] ?: 0) + 1; jobs.remove(key)?.cancel() }
-    private fun request(key: String, failure: (AppFailure) -> Unit, resourceMeetingId: String? = null, operation: suspend () -> Unit) {
-        if (scope() == null) return
+    private fun request(key: String, failure: (AppFailure) -> Unit, resourceMeetingId: String? = null, operation: suspend () -> Unit): Job? {
+        val requestScope = identity ?: return null
+        if (requestScope != scope()) return null
         cancel(key)
-        val ticket = tickets.getValue(key); val epoch = generation; val requestScope = scope()
+        val ticket = tickets.getValue(key); val epoch = generation
         val requestMeetingId = resourceMeetingId ?: state.value.meetingId
-        jobs[key] = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            try { operation() }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (requestScope != scope()) return@launch
+                operation()
+            }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (e: Exception) {
                 coroutineContext.ensureActive()
@@ -540,8 +561,14 @@ class RecordingsViewModel(
                         }
                         failure(error)
                     }
-            } finally { if (tickets[key] == ticket) jobs.remove(key) }
-        }.also(Job::start)
+            } finally {
+                // Ticket numbers can be reused after close() starts a new generation.
+                if (jobs[key] === coroutineContext.job) jobs.remove(key)
+            }
+        }
+        jobs[key] = job
+        job.start()
+        return job
     }
     private suspend fun checkCurrent() { coroutineContext.ensureActive(); if (scope() != identity) throw CancellationException("Identity changed") }
     class Factory(private val foundation: FoundationRepository, private val meetings: MeetingsRepository, private val recordings: RecordingsRepository) : ViewModelProvider.Factory {

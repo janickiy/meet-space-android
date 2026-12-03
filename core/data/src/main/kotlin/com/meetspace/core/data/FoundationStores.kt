@@ -11,7 +11,9 @@ import com.meetspace.core.model.AppFailure
 import com.meetspace.core.model.FailureKind
 import com.meetspace.core.model.ServerProfile
 import com.meetspace.core.model.ThemeMode
+import java.io.DataInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.security.KeyStore
 import java.security.MessageDigest
 import javax.crypto.Cipher
@@ -75,8 +77,8 @@ internal class KeystoreCredentialStore(context: Context) : CredentialStore {
             val file = file(scope)
             if (!file.baseFile.exists()) return@synchronized null
             try {
-                val bytes = file.readFully()
-                if (bytes.size !in 30..MAX_BYTES || bytes[0] != FORMAT_VERSION || bytes[1].toInt() != IV_BYTES) {
+                val bytes = file.openRead().use(::readSessionEnvelope)
+                if (bytes[0] != FORMAT_VERSION || bytes[1].toInt() != IV_BYTES) {
                     throw IllegalStateException()
                 }
                 val iv = bytes.copyOfRange(2, 2 + IV_BYTES)
@@ -111,6 +113,7 @@ internal class KeystoreCredentialStore(context: Context) : CredentialStore {
                 val encrypted = try { cipher.doFinal(clear) } finally { clear.fill(0) }
                 check(cipher.iv.size == IV_BYTES)
                 val bytes = byteArrayOf(FORMAT_VERSION, IV_BYTES.toByte()) + cipher.iv + encrypted
+                check(bytes.size <= MAX_SESSION_FILE_BYTES)
                 val file = file(scope)
                 val stream = file.startWrite()
                 try { stream.write(bytes); file.finishWrite(stream) }
@@ -154,7 +157,19 @@ internal class KeystoreCredentialStore(context: Context) : CredentialStore {
         const val KEY_ALIAS = "meetspace_session_aes_gcm_v1"
         const val FORMAT_VERSION: Byte = 1
         const val IV_BYTES = 12
-        const val MAX_BYTES = 32 * 1024
+    }
+}
+
+private const val MAX_SESSION_FILE_BYTES = 32 * 1024
+
+/** Bound allocation before reading the private file and reject a partial or changing envelope. */
+internal fun readSessionEnvelope(stream: FileInputStream): ByteArray {
+    val size = stream.channel.size()
+    // Two header bytes, a 12-byte IV and a 16-byte authentication tag.
+    check(size in 30L..MAX_SESSION_FILE_BYTES.toLong())
+    return ByteArray(size.toInt()).also {
+        DataInputStream(stream).readFully(it)
+        check(stream.read() == -1)
     }
 }
 

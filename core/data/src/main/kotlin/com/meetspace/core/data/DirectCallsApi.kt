@@ -16,8 +16,7 @@ import com.meetspace.core.model.ChatPeer
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 
-internal class DirectCallsApi(api: MeetSpaceApi) {
-    private val wire = MessagingApi(api)
+internal class DirectCallsApi(private val wire: MessagingApi) {
     suspend fun start(origin: String, token: String, target: String, requestId: String, clientId: String): DirectCall =
         call(wire.request(origin, token, listOf("calls"), "POST", fields(
             "targetUserId" to inputId(target), "clientRequestId" to inputId(requestId), "clientId" to inputId(clientId))).item())

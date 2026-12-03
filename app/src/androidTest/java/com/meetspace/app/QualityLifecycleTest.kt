@@ -10,7 +10,9 @@ import android.system.Os
 import android.system.OsConstants
 import android.view.View
 import android.view.ViewGroup
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModelProvider
@@ -21,9 +23,11 @@ import androidx.media3.ui.PlayerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.meetspace.core.media.CallPhase
+import com.meetspace.core.model.ChatMessageInput
 import java.io.File
 import java.lang.ref.WeakReference
 import java.net.URI
+import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -126,6 +130,56 @@ class QualityLifecycleTest {
                 engine.leave()
                 await("final call cleanup", 20_000) { engine.state.value.phase == CallPhase.IDLE }
             }
+        }
+    }
+
+    /** Phone layout, disposable stage07 only. Require a fresh HTTPS result even on cache hits. */
+    @Test fun chatOpenCloseBatches() = runBlocking {
+        requireOptIn("live-messaging.properties")
+        val backend = app.liveMessagingBackend
+        check(app.repository === backend.primary)
+        try {
+            val owner = backend.loginPrimary()
+            val member = backend.actor(1)
+            val direct = owner.liveMessaging.createDirect(checkNotNull(member.state.value.session).user.id)
+            val message = owner.liveMessaging.sendMessage(direct.id,
+                ChatMessageInput(UUID.randomUUID().toString(), "Lifecycle check"))
+            val measure = Measurement("chat")
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var vm: MessagingViewModel
+                scenario.onActivity { vm = ViewModelProvider(it)[MessagingViewModel::class.java] }
+                compose.waitUntil(30_000) { compose.onAllNodesWithTag("tab-messages").fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithTag("tab-messages").performClick()
+                await("realtime and conversation list") {
+                    vm.state.value.run { realtimeLabel == "Обновления подключены" && conversations.data.orEmpty().any { it.id == direct.id } }
+                }
+                compose.onNodeWithTag("messaging-single-pane").assertIsDisplayed()
+                var nextVisit = 0L
+                measure.run(count("qualityWarmup", 3, 1, 10), count("qualityChatCycles", 100, 1, 100)) { cycle ->
+                    // Keep the local fixture below its per-minute request limits. Test thread only.
+                    SystemClock.sleep((nextVisit - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                    nextVisit = SystemClock.elapsedRealtime() + 1_200
+                    compose.onNodeWithTag("conversation-${direct.id}").assertIsDisplayed().performClick()
+                    await("loaded conversation and message") {
+                        vm.state.value.run {
+                            selectedId == direct.id && !detail.loading && detail.error == null && detail.data?.id == direct.id &&
+                                !messages.loading && messages.error == null && messages.data.orEmpty().any { it.id == message.id }
+                        }
+                    }
+                    compose.onNodeWithTag("message-${message.id}").assertIsDisplayed()
+                    // The contents are cached by design. Only watch the per-visit loading states.
+                    measure.watch("detailState", cycle, vm.state.value.detail)
+                    measure.watch("messageState", cycle, vm.state.value.messages)
+                    compose.onNodeWithTag("conversation-back").performClick()
+                    compose.onNodeWithTag("conversation-list").assertIsDisplayed()
+                    assertNull(vm.state.value.selectedId)
+                    assertNull(vm.state.value.messages.data)
+                    assertNull(vm.state.value.detail.data)
+                }
+            }
+        } finally {
+            backend.finish()
+            app.messagingNotifications.clear()
         }
     }
 

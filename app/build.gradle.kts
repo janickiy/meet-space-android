@@ -19,8 +19,8 @@ android {
         targetSdk = 36
         buildConfigField("boolean", "FCM_CONFIGURED", firebaseConfigured.toString())
         manifestPlaceholders["fcmConfigured"] = firebaseConfigured.toString()
-        versionCode = 66
-        versionName = "0.6.21"
+        versionCode = 67
+        versionName = "0.6.22"
         testInstrumentationRunner = "com.meetspace.app.MeetSpaceTestRunner"
     }
     sourceSets["main"].assets.apply { srcDir(rootProject.file("installer/v1")); srcDir(rootProject.file("installer/legacy")); exclude("**/__pycache__/**") }
@@ -44,6 +44,11 @@ android {
 }
 kotlin { jvmToolchain(17) }
 dependencies {
+    constraints {
+        implementation("com.google.guava:guava:33.7.2-android") {
+            because("First patched Android release for GHSA-xxph-c9ww-hj94")
+        }
+    }
     if (leakCanaryEnabled) {
         debugImplementation("com.squareup.leakcanary:leakcanary-android:2.14")
         androidTestImplementation("com.squareup.leakcanary:leakcanary-android-instrumentation:2.14")
@@ -65,7 +70,6 @@ dependencies {
     implementation(libs.compose.adaptive)
     implementation(libs.window.core)
     implementation(libs.android.core)
-    implementation(libs.compose.tooling.preview)
     implementation(libs.activity.compose)
     implementation(libs.lifecycle.runtime.compose)
     implementation(libs.lifecycle.viewmodel.compose)

@@ -36,7 +36,7 @@ internal class FormEditorWindow {
 
 /**
  * Compose idle does not await the platform IME animation. Form callback tests dismiss
- * the editor, then scroll and wait for stable geometry before retaining a real pointer click.
+ * the editor and wait for stable geometry before revealing the button for a real pointer click.
  */
 @OptIn(ExperimentalTestApi::class)
 internal fun ComposeContentTestRule.settleFormEditorForClick(
@@ -46,7 +46,6 @@ internal fun ComposeContentTestRule.settleFormEditorForClick(
 ): SemanticsNodeInteraction {
     runOnIdle { editor.dismiss() }
     waitUntil(timeoutMillis = 5_000) { editor.imeBottom.get() == 0 }
-    if (scroll) target.performScrollTo()
     var bounds: DpRect? = null
     var stableSince = SystemClock.uptimeMillis()
     waitUntil(timeoutMillis = 5_000) {
@@ -58,5 +57,7 @@ internal fun ComposeContentTestRule.settleFormEditorForClick(
         }
         editor.imeBottom.get() == 0 && now - stableSince >= 350
     }
+    // The IME resize can undo a scroll performed before the form's bounds settle.
+    if (scroll) target.performScrollTo()
     return target.assertIsDisplayed()
 }

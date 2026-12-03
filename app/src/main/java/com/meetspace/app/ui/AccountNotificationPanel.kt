@@ -1,6 +1,8 @@
 package com.meetspace.app.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
@@ -74,6 +76,14 @@ internal fun AccountNotificationPanel(state: MessagingUiState, actions: Messagin
                 hint = "Получать выбранные события по электронной почте.") {
                 saved = false; draft = prefs.copy(email = it)
             }
+            val confirmation = remember { BringIntoViewRequester() }
+            if (saved && !dirty) {
+                // On narrow screens the acknowledgement wraps below the tapped button.
+                LaunchedEffect(confirmation) {
+                    withFrameNanos { }
+                    confirmation.bringIntoView()
+                }
+            }
             FlowRow(Modifier.fillMaxWidth().padding(top = if (wide) 24.dp else 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(onClick = {
@@ -86,7 +96,7 @@ internal fun AccountNotificationPanel(state: MessagingUiState, actions: Messagin
                     modifier = Modifier.heightIn(min = 46.dp).testTag("account-notification-save")) {
                     Text("Сохранить настройки", fontSize = 13.16.sp, lineHeight = 19.74.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp)
                 }
-                if (saved && !dirty) Row(Modifier.heightIn(min = 46.dp).testTag("account-notification-saved")
+                if (saved && !dirty) Row(Modifier.heightIn(min = 46.dp).testTag("account-notification-saved").bringIntoViewRequester(confirmation)
                     .semantics { liveRegion = LiveRegionMode.Polite }, verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = colors.primary)
@@ -110,8 +120,10 @@ private fun NotificationSectionHeading(label: String, wide: Boolean) {
 internal fun NotificationSwitch(label: String, value: Boolean, enabled: Boolean, tag: String,
     hint: String? = null, verticalPadding: Dp = 16.dp, change: (Boolean) -> Unit) {
     val track = (if (value) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant).copy(alpha = if (enabled) 1f else .45f)
+    // Measure the whole touch target before rounding the padding to device pixels.
+    val minHeight = if (verticalPadding == 0.dp) 44.dp else 32.dp + verticalPadding * 2
     Row(Modifier.fillMaxWidth().toggleable(value, enabled = enabled, role = Role.Switch, onValueChange = change)
-        .testTag(tag).padding(vertical = verticalPadding).heightIn(min = if (verticalPadding == 0.dp) 44.dp else 32.dp), verticalAlignment = Alignment.CenterVertically,
+        .testTag(tag).heightIn(min = minHeight).padding(vertical = verticalPadding), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(18.dp)) {
         Column(Modifier.weight(1f)) {
             Text(label, fontSize = 13.44.sp, lineHeight = 20.832.sp, letterSpacing = 0.sp)

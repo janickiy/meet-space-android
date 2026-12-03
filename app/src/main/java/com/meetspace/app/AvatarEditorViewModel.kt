@@ -36,6 +36,7 @@ internal class AvatarEditorViewModel : ViewModel() {
     private val mutable = MutableStateFlow<AvatarEditorState?>(null)
     val state: StateFlow<AvatarEditorState?> = mutable.asStateFlow()
     private var boundKey: String? = null
+    private var account: String? = null
     private var session = 0L
     private var request = 0L
     private var work: Job? = null
@@ -44,6 +45,16 @@ internal class AvatarEditorViewModel : ViewModel() {
     private val saved = LinkedHashMap<String, Saved>(8, .75f, true)
     private var savedBytes = 0
     internal val cachedBytes: Int get() = savedBytes
+
+    /** The Activity's store survives rotation, but its private originals must not survive logout. */
+    @MainThread
+    fun bindAccount(identity: String?) {
+        if (account == identity) return
+        account = identity
+        boundKey = null
+        dismiss()
+        clearOriginals()
+    }
 
     @MainThread
     fun bind(key: String) {
@@ -225,10 +236,14 @@ internal class AvatarEditorViewModel : ViewModel() {
     private fun safeError(error: Exception, fallback: String): String =
         (error as? IllegalArgumentException)?.message?.takeIf { it.isNotBlank() && it.length <= 200 } ?: fallback
 
-    override fun onCleared() {
-        dismiss()
+    private fun clearOriginals() {
         saved.clear()
         savedBytes = 0
+    }
+
+    override fun onCleared() {
+        dismiss()
+        clearOriginals()
         super.onCleared()
     }
 

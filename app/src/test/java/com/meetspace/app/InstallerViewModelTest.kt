@@ -507,6 +507,130 @@ class InstallerViewModelTest {
         model.foreground(false);model.foreground(true);advanceTimeBy(120_000);runCurrent()
         assertEquals(1,repo.statusCalls);model.detach()
     }
+    @Test fun pendingReadIsNotRepeatedWhenWizardStateChangesDuringStorageRead() = runTest(dispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        val repo = Fake().apply { pendingGate = gate }
+        val model = InstallerViewModel(repo)
+        try {
+            runCurrent()
+            model.start(endpoint, options.domain, verified())
+            model.authenticate(options, "", false)
+            runCurrent()
+            gate.complete(Unit)
+            runCurrent()
+            assertEquals(1, repo.pendingCalls)
+            assertEquals(1, repo.planCalls)
+        } finally { model.detach() }
+    }
+
+    @Test fun unreadablePendingTicketBlocksNewPlanUntilStorageRecovers() = runTest(dispatcher) {
+        val ticket = InstallTicket(endpoint, plan, "6f0f7f66-ea40-406e-a582-98bb9df557ca")
+        val repo = Fake().apply { saved = ticket; pendingUnavailable = true }
+        val model = InstallerViewModel(repo)
+        try {
+            runCurrent()
+            model.start(endpoint, options.domain, verified())
+            model.authenticate(options, "", false)
+            runCurrent()
+            assertEquals(0, repo.planCalls)
+            assertNull(model.state.value.plan)
+            assertNotNull(model.state.value.error)
+            assertEquals(InstallScreen.ACCESS, model.state.value.screen)
+            assertTrue(repo.controls.isEmpty())
+            repo.pendingUnavailable = false
+            model.authenticate(options, "", false)
+            runCurrent()
+            assertEquals(ticket, model.state.value.ticket)
+            assertEquals(listOf("status"), repo.controls)
+            assertEquals(0, repo.planCalls)
+            assertTrue(repo.mutations.isEmpty())
+        } finally { model.detach() }
+    }
+
+    @Test fun cancelledStatusFailureCannotChangeReplacementAccess() = runTest(dispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        val repo = Fake().apply {
+            saved = InstallTicket(endpoint, plan, "6f0f7f66-ea40-406e-a582-98bb9df557ca")
+            statusGate = gate
+            ignoreStatusCancellation = true
+            missing = true
+        }
+        val model = InstallerViewModel(repo)
+        try {
+            runCurrent()
+            model.start(endpoint, options.domain, verified())
+            runCurrent()
+            assertEquals(1, repo.statusCalls)
+            model.detach()
+            model.reconnect()
+            val replacement = model.state.value
+            gate.complete(Unit)
+            runCurrent()
+            assertEquals(replacement, model.state.value)
+            assertTrue(model.state.value.needsAccess)
+        } finally { model.detach() }
+    }
+
+    @Test fun reconnectAfterTerminalFailureAllowsExplicitResumeWithoutRepeatingApply() = runTest(dispatcher) {
+        for (outcome in listOf("cancelled", "failed")) {
+            val repo = Fake().apply { remoteState = outcome }
+            val model = setupModel(repo)
+            try {
+                runCurrent()
+                model.apply(true, true, true, adminPassword = adminPassword)
+                runCurrent()
+                assertTrue(model.state.value.needsAccess)
+                val ticket = repo.saved
+                model.reconnect()
+                model.authenticate(options, "retry-only", false)
+                runCurrent()
+                assertEquals(listOf("status"), repo.controls)
+                assertFalse(outcome, model.state.value.needsAccess)
+                assertFalse(model.state.value.observing)
+                repo.remoteState = "running"
+                model.control("resume")
+                runCurrent()
+                assertEquals(listOf("status", "resume"), repo.controls)
+                assertEquals(ticket, model.state.value.ticket)
+                assertEquals(1, repo.applyCount)
+                assertTrue(model.state.value.observing)
+            } finally { model.detach() }
+        }
+    }
+
+    @Test fun staleApplyAfterRunningStatusCannotRepeatRemoteMutation() = runTest(dispatcher) {
+        val repo = Fake()
+        val model = setupModel(repo)
+        try {
+            runCurrent()
+            repeat(2) {
+                model.apply(true, true, true, adminPassword = adminPassword)
+                runCurrent()
+            }
+            assertEquals(listOf("remember", "apply"), repo.mutations)
+            assertTrue(model.state.value.observing)
+        } finally { model.detach() }
+    }
+
+    @Test fun idlePlanExpiresWithoutStartingAnInstallation() = runTest(dispatcher) {
+        val original = "test-only".toByteArray()
+        val repo = Fake()
+        val model = InstallerViewModel(repo)
+        try {
+            model.start(endpoint, options.domain, verified(bytes = original))
+            model.authenticate(options, "", false)
+            runCurrent()
+            assertEquals(InstallScreen.PLAN, model.state.value.screen)
+            advanceTimeBy(VerifiedInstallationAccess.TTL_MILLIS)
+            runCurrent()
+            assertTrue(model.state.value.needsAccess)
+            assertTrue(original.all { it == 0.toByte() })
+            model.apply(true, true, true, adminPassword = adminPassword)
+            runCurrent()
+            assertTrue(repo.mutations.isEmpty())
+        } finally { model.detach() }
+    }
+
     private inner class Fake : SshInstallerRepository {
         var saved:InstallTicket?=null;var applyCount=0;var statusCalls=0;var loseApply=false;var missing=false;var expired=false;var lastControl:String?=null;var remoteState="running"
         var statusGate:CompletableDeferred<Unit>?=null;var applyGate:CompletableDeferred<Unit>?=null;var ignoreStatusCancellation=false;var planFailure:String?=null
@@ -543,7 +667,14 @@ class InstallerViewModelTest {
                 return status(ticket,if(action=="cancel")"cancel_requested" else snapshot)
             } finally { destroy(credentials) }
         }
-        override suspend fun pending():InstallTicket? { pendingGate?.await();return saved }
+        var pendingCalls = 0
+        var pendingUnavailable = false
+        override suspend fun pending(): InstallTicket? {
+            pendingCalls++
+            pendingGate?.await()
+            if (pendingUnavailable) throw java.io.IOException()
+            return saved
+        }
         override suspend fun remember(ticket:InstallTicket) { mutations+="remember";saved=ticket }
         override suspend fun forget() { saved=null }
     }

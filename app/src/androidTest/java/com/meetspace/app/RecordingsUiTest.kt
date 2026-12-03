@@ -201,6 +201,37 @@ class RecordingsUiTest {
         compose.onNodeWithTag("recordings-library-search").assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
     }
 
+    @Test fun largeLibraryKeepsSearchDuringProgressUpdates() {
+        val rows = List(30) { group ->
+            val owner = meeting.copy(id = "meeting-$group", title = "Команда №$group")
+            RecordingLibraryMeeting(owner, RecordingsLoad(RecordingPage(List(12) { index ->
+                record.copy(id = "rec-$group-$index", conferenceId = owner.id, createdAt = at.plusSeconds(index.toLong()))
+            }, null)))
+        }
+        var state by mutableStateOf(library.copy(library = RecordingLibrary(rows, loaded = true)))
+        compose.setContent { Screen(state, width = 390, height = 844) }
+        val catalog = compose.onNodeWithTag("recordings-library")
+        val search = compose.onNodeWithTag("recordings-library-search")
+        catalog.performScrollToNode(hasTestTag("recordings-library-search"))
+        android.os.Trace.beginSection("MeetSpace recording catalog search")
+        try {
+            for (query in listOf("Окт", "Октября", "Октября 2026", "Октября 2027", "Команда №29")) {
+                search.performSemanticsAction(SemanticsActions.SetText) { assertTrue(it(AnnotatedString(query))) }
+                compose.waitForIdle()
+            }
+        } finally { android.os.Trace.endSection() }
+        android.os.Trace.beginSection("MeetSpace recording catalog progress")
+        try {
+            repeat(24) { index ->
+                compose.runOnIdle { state = state.copy(download = RecordingDownloadUi("fixture.mp4", index.toLong(), 24L)) }
+                compose.waitForIdle()
+            }
+        } finally { android.os.Trace.endSection() }
+        catalog.performScrollToNode(hasTestTag("recording-row-rec-29-11"))
+        compose.onNodeWithTag("recording-row-rec-29-11").assertIsDisplayed()
+        compose.onNodeWithText("Найдено: 12").assertExists()
+    }
+
     @Test fun meetingSelectorSearchesLoadedPagesAndRetainsPaginationAndActiveFilter() {
         var selected: String? = null
         var filter: MeetingsView? = null

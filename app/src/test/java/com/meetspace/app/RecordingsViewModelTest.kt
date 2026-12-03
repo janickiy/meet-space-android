@@ -36,7 +36,38 @@ class RecordingsViewModelTest {
         val tracks = record().copy(mode = "individual_tracks", files = listOf(archive))
         r.detail = { tracks }
         m.actions.refreshDetail(); runCurrent()
+        assertTrue("The old video is absent from the refreshed card", lease.closed)
+        assertNull(m.playback.value)
         assertFalse(tracks.playable); assertNotNull(m.queueExport(tracks, archive)); m.close()
+    }
+    @Test fun refreshedDetailRejectsAnOutstandingPlaybackLeaseForThePreviousFile() = runTest {
+        val gate = CompletableDeferred<RecordingAccess>()
+        val lease = Access()
+        val records = Records().apply { access = { withContext(NonCancellable) { gate.await() } } }
+        val model = RecordingsViewModel(Foundation(), Meetings(), records)
+        model.show("room"); runCurrent(); model.openRecording("record"); runCurrent()
+        model.play(record(), media); runCurrent()
+        assertTrue(model.state.value.mediaBusy)
+        records.detail = { record().copy(files = listOf(media.copy(id = "replacement"))) }
+        model.actions.refreshDetail(); runCurrent()
+        gate.complete(lease); runCurrent()
+        assertTrue(lease.closed)
+        assertNull(model.playback.value)
+        assertFalse(model.state.value.mediaBusy)
+        model.close()
+    }
+
+    @Test fun refreshedDetailKeepsPlaybackWhileTheSameFileIsAvailable() = runTest {
+        val records = Records()
+        val model = RecordingsViewModel(Foundation(), Meetings(), records)
+        model.show("room"); runCurrent(); model.openRecording("record"); runCurrent()
+        model.play(record(), media); runCurrent()
+        val lease = records.leases.single()
+        records.detail = { record().copy(status = "partial_ready", durationSec = 42) }
+        model.actions.refreshDetail(); runCurrent()
+        assertSame(lease, model.playback.value?.access)
+        assertFalse(lease.closed)
+        model.close()
     }
     @Test fun deletingRecordKeepsDataUntilAcknowledgedAndClosesPlayerThen() = runTest {
         val r = Records(); val gate = CompletableDeferred<Unit>(); r.deletion = { gate.await() }
@@ -47,6 +78,74 @@ class RecordingsViewModelTest {
         gate.complete(Unit); runCurrent()
         assertFalse(m.state.value.deleting); assertTrue(r.leases.single().closed); assertNull(m.state.value.detailId)
         assertTrue(m.state.value.recordings.data!!.items.isEmpty()); m.close()
+    }
+
+    @Test fun deletingRecordingOpenedFromCatalogueReturnsToCatalogue() = runTest {
+        val owned = record().copy(requestedBy = "user")
+        val repository = Records().apply {
+            detail = { owned }
+            library = { _, _ -> RecordingLibraryPage(listOf(RecordingLibraryItem(meeting(), owned)), null) }
+        }
+        val model = RecordingsViewModel(Foundation(), Meetings(), repository)
+        model.show(); runCurrent()
+        model.actions.openLibrary("room", owned.id); runCurrent()
+        assertTrue(model.state.value.detailFromLibrary)
+
+        model.deleteRecording(owned); runCurrent()
+
+        assertNull(model.state.value.detailId)
+        assertNull(model.state.value.meetingId)
+        assertTrue(model.state.value.library.loaded)
+        assertTrue(model.state.value.library.meetings.single().recordings.data!!.items.isEmpty())
+        assertEquals("Запись удалена.", model.state.value.notice)
+        model.close()
+    }
+
+    @Test fun lateDeletionKeepsPlaybackOfANewerDetail() = runTest {
+        val deleted = record().copy(requestedBy = "user")
+        val kept = record().copy(id = "kept")
+        val completion = CompletableDeferred<Unit>()
+        val repository = Records().apply {
+            detail = { deleted }
+            list = { RecordingPage(listOf(deleted, kept), null) }
+            deletion = { completion.await() }
+        }
+        val model = RecordingsViewModel(Foundation(), Meetings(), repository)
+        model.show("room"); runCurrent()
+        model.openRecording(deleted.id); runCurrent()
+        model.deleteRecording(deleted); runCurrent()
+        model.closeDetail()
+        repository.detail = { kept }
+        model.openRecording(kept.id); runCurrent()
+        model.play(kept, media); runCurrent()
+        val keptPlayback = model.playback.value
+        assertNotNull(keptPlayback)
+
+        completion.complete(Unit); runCurrent()
+
+        assertEquals(kept.id, model.state.value.detailId)
+        assertSame(keptPlayback, model.playback.value)
+        assertFalse(repository.leases.single().closed)
+        assertEquals(listOf(kept.id), model.state.value.recordings.data!!.items.map { it.id })
+        model.close()
+    }
+
+    @Test fun queuedDeletionIsDroppedWhenTheAccountChangesBeforeTheRequestStarts() = runTest {
+        val foundation = Foundation()
+        var deletions = 0
+        val repository = Records().apply { deletion = { deletions++ } }
+        val model = RecordingsViewModel(foundation, Meetings(), repository)
+        model.show("room"); runCurrent()
+
+        model.deleteRecording(record().copy(requestedBy = "user"))
+        foundation.state.value = foundation.state.value.copy(
+            session = AccountSession(User("other", "other@example.test"), Capabilities(), true),
+        )
+        runCurrent()
+
+        assertEquals(0, deletions)
+        assertFalse(model.state.value.visible)
+        model.close()
     }
 
     @Test fun accountChangeDropsEvenLateNonCancellableResponse() = runTest {
@@ -65,6 +164,29 @@ class RecordingsViewModelTest {
         m.show("room"); runCurrent(); m.openMeeting("second"); runCurrent()
         gate.complete(RecordingPage(listOf(record().copy(id = "stale")), null)); runCurrent()
         assertEquals("second", m.state.value.recordings.data!!.items.single().conferenceId)
+    }
+    @Test fun finishedRequestFromPreviousRouteCannotUnregisterTheCurrentDownload() = runTest {
+        val old = CompletableDeferred<Unit>()
+        val current = CompletableDeferred<Unit>()
+        val records = Records()
+        val model = RecordingsViewModel(Foundation(), Meetings(), records)
+        var removed = 0
+        model.show("room"); runCurrent()
+        assertNotNull(model.queueExport(record(), media))
+        assertTrue(model.exportTo(cleanup = { removed++ }) { _, _ -> withContext(NonCancellable) { old.await() } })
+        runCurrent()
+        model.show("room"); runCurrent()
+        assertNotNull(model.queueExport(record(), media))
+        assertTrue(model.exportTo(cleanup = { removed++ }) { _, _ -> current.await() })
+        runCurrent()
+        old.complete(Unit); runCurrent()
+        assertEquals(1, removed)
+        assertNotNull(model.state.value.download)
+        model.cancelDownload(); runCurrent()
+        current.complete(Unit); runCurrent()
+        assertEquals("Both interrupted documents must be removed", 2, removed)
+        assertEquals("Скачивание отменено.", model.state.value.notice)
+        model.close()
     }
     @Test fun readyPlaybackAccessIsReacquiredAndClosedOnLogout() = runTest {
         val f = Foundation(); val r = Records(); val m = RecordingsViewModel(f, Meetings(), r)
@@ -190,6 +312,25 @@ class RecordingsViewModelTest {
         m.show(); runCurrent(); m.actions.filterMeetings(MeetingsView.ACTIVE); runCurrent()
         assertEquals(listOf(MeetingsView.ACTIVE), meetings.queries.map { it.view })
         m.actions.moreMeetings(); runCurrent(); assertNotNull(m.state.value.meetings.error)
+    }
+    @Test fun meetingPickerRejectsAnAlternatingCursorLoopAndResetsHistoryOnRefresh() = runTest {
+        val meetings = Meetings().apply {
+            page = { query ->
+                val id = query.cursor ?: "start"
+                MeetingPage(listOf(meeting().copy(id = id)), if (query.cursor == "a") "b" else "a")
+            }
+        }
+        val model = RecordingsViewModel(Foundation(), meetings, Records())
+        model.show(); runCurrent()
+        model.actions.chooseMeeting(); runCurrent()
+        repeat(2) { model.actions.moreMeetings(); runCurrent() }
+        assertNotNull(model.state.value.meetings.error)
+        assertEquals(listOf("start", "a"), model.state.value.meetings.data!!.items.map { it.id })
+        model.actions.refreshMeetings(); runCurrent()
+        model.actions.moreMeetings(); runCurrent()
+        assertNull(model.state.value.meetings.error)
+        assertEquals("b", model.state.value.meetings.data!!.nextCursor)
+        model.close()
     }
 
     @Test fun globalLibraryLoadsOneBoundedBatchAndWaitsForExplicitContinuation() = runTest {

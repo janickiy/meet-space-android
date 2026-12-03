@@ -1,20 +1,9 @@
 package com.meetspace.core.data
 
-import com.meetspace.core.model.AppFailure
-import com.meetspace.core.model.FailureKind
 import com.meetspace.core.model.*
-import com.meetspace.core.model.MeetingHistory
-import com.meetspace.core.model.MeetingInput
-import com.meetspace.core.model.MeetingPage
-import com.meetspace.core.model.MeetingParticipant
-import com.meetspace.core.model.MeetingRecordingsSummary
-import com.meetspace.core.model.MeetingTransition
-import com.meetspace.core.model.MeetingsQuery
 import java.time.Instant
 import java.util.UUID
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.SerializationException
-import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -192,9 +181,6 @@ private fun validateSchedule(at: Instant?, duration: Int?) {
         (at <= Instant.now() || at > Instant.parse("9999-12-31T23:59:59Z"))) invalidInput()
 }
 private fun invalidInput(): Nothing = throw AppFailure(FailureKind.VALIDATION, "Проверьте название, время и длительность встречи.")
-private inline fun <reified T> decode(body: String): T = try { wireJson.decodeFromString<T>(body) }
-catch (_: SerializationException) { throw InvalidContract() }
-catch (_: IllegalArgumentException) { throw InvalidContract() }
 
 @Serializable private data class TimelineDto(val status: String, val items: List<MeetingDto>?, val nextCursor: String?)
 @Serializable private data class MeetingResponse(val status: String, val item: MeetingDto)

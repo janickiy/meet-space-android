@@ -18,3 +18,4 @@ app/google-services.json
 *.keystore
 keystore.properties
 signing.properties
+release-signing-private.pem

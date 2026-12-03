@@ -1,13 +1,5 @@
 package com.meetspace.app.ui
 
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.PathParser
-import androidx.compose.ui.unit.dp
-
 /** Outline paths from the meeting prototype's icon set. */
 internal object MeetingIcons {
     val ArrowUpRight by lazy { icon("ArrowUpRight", "M7 7h10v10", "M7 17 17 7") }
@@ -32,11 +24,5 @@ internal object MeetingIcons {
             "M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z")
     }
 
-    private fun icon(name: String, vararg paths: String): ImageVector =
-        ImageVector.Builder("Meeting$name", 24.dp, 24.dp, 24f, 24f).apply {
-            paths.forEach { path ->
-                addPath(PathParser().parsePathString(path).toNodes(), stroke = SolidColor(Color.Black),
-                    strokeLineWidth = 1.75f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round)
-            }
-        }.build()
+    private fun icon(name: String, vararg paths: String) = outlineIcon("Meeting$name", paths)
 }

@@ -1,7 +1,12 @@
 package com.meetspace.core.model
 
 /** Account creation and session creation are separate backend operations. */
-data class RegistrationResult(val user: User, val signedIn: Boolean, val signInFailure: String? = null)
+data class RegistrationResult(
+    val user: User,
+    val signedIn: Boolean,
+    val signInFailure: String? = null,
+    val emailVerificationRequired: Boolean = false,
+)
 
 enum class RegistrationField { NAME, EMAIL, PASSWORD, CONFIRMATION }
 data class RegistrationValidationError(val field: RegistrationField, val message: String)

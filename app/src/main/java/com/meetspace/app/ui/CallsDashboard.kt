@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -23,7 +25,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -31,6 +32,7 @@ import com.meetspace.core.model.*
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
@@ -49,88 +51,111 @@ internal fun MeetingsHeader(wide: Boolean, calendar: () -> Unit, recordings: () 
 @Composable
 internal fun CallsDashboard(state: MeetingsUiState, repository: RepositoryState, actions: MeetingsActions,
     onCreate: () -> Unit, onSchedule: () -> Unit, onJoin: () -> Unit, onZone: () -> Unit, onFolders: () -> Unit = {}, modifier: Modifier = Modifier) {
-    var query by remember { mutableStateOf("") }
+    val selfId = repository.session?.user?.id
+    var query by remember(repository.selectedProfileId, selfId) { mutableStateOf("") }
     var filters by remember { mutableStateOf(false) }
     val periodSelected = state.listFrom != null || state.listTo != null
     val filterCount = (if (state.listScope == MeetingsScope.ALL) 0 else 1) + (if (periodSelected) 1 else 0)
     val reset = { query = ""; actions.listPeriod(null, null); actions.listFilter(state.listView, MeetingsScope.ALL) }
+    val loaded = state.list.data?.items.orEmpty()
+    val search = query.trim()
+    val rows = remember(loaded, search) {
+        if (search.isEmpty()) loaded else loaded.filter { it.title.contains(search, ignoreCase = true) }
+    }
     BoxWithConstraints(modifier.fillMaxSize().testTag("calls")) {
         val readableWidth = maxWidth / LocalDensity.current.fontScale.coerceAtLeast(1f)
         val wide = readableWidth >= 780.dp
         val expanded = readableWidth >= 1080.dp
-        Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
-            .verticalScroll(rememberScrollState()).padding(horizontal = if (wide) 54.dp else 16.dp, vertical = if (wide) 28.dp else 20.dp)
-            .testTag(if (wide) "calls-wide" else "calls-compact"), horizontalAlignment = Alignment.CenterHorizontally) {
-            Column(Modifier.widthIn(max = 1200.dp).fillMaxWidth()) {
-                MeetingQuickActions(wide, expanded, state, onCreate, onSchedule, onJoin)
-                if (wide) HorizontalDivider(Modifier.padding(top = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                Row(Modifier.widthIn(max = 650.dp).fillMaxWidth().height(IntrinsicSize.Min).padding(top = 8.dp, bottom = 24.dp), horizontalArrangement = Arrangement.spacedBy(if (wide) 10.dp else 8.dp)) {
-                    WorkspaceShortcut("Записи и материалы", WorkspaceHeaderIcons.Recordings, { actions.recordings(null) }, Modifier.weight(1f).testTag("meetings-library-shortcut"))
-                    WorkspaceShortcut("Мои папки", MeetingIcons.Folder, onFolders, Modifier.weight(1f).testTag("meetings-folders-shortcut"))
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Мои встречи", Modifier.weight(1f).semantics { heading() }, fontSize = if (wide) 22.sp else 17.sp, lineHeight = if (wide) 33.sp else 26.sp, fontWeight = FontWeight.SemiBold)
-                    Text(meetingZoneLabel(state), Modifier.clip(RoundedCornerShape(6.dp)).clickable(role = Role.Button, onClick = onZone).padding(start = 6.dp, top = 7.dp, bottom = 7.dp).testTag("meeting-zone"),
-                        fontSize = if (wide) 11.sp else 10.sp, lineHeight = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (wide) Row(Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                    Box(Modifier.weight(1f)) { Box(Modifier.widthIn(max = 430.dp).fillMaxWidth()) { MeetingViewTabs(state, actions, expanded) } }
-                    Box(Modifier.width(if (expanded) 320.dp else 260.dp)) { MeetingSearch(query) { query = it } }
-                } else {
-                    Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(Modifier.weight(1f)) { MeetingSearch(query) { query = it } }
-                        Box {
-                            OutlinedIconButton(onClick = { filters = true }, shape = RoundedCornerShape(13.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier.size(48.dp).testTag("calls-filters")) {
-                                Icon(MeetingIcons.Filters, "Фильтры встреч", Modifier.size(20.dp))
+        val gutter = if (wide) 54.dp else 16.dp
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+            .testTag(if (wide) "calls-wide" else "calls-compact"), contentAlignment = Alignment.TopCenter) {
+            LazyColumn(
+                Modifier.widthIn(max = 1200.dp + gutter * 2).fillMaxSize().testTag("meeting-catalogue"),
+                contentPadding = PaddingValues(horizontal = gutter, vertical = if (wide) 28.dp else 20.dp),
+            ) {
+                item("list-controls", contentType = "list-controls") {
+                    Column(Modifier.fillMaxWidth()) {
+                        MeetingQuickActions(wide, expanded, state, onCreate, onSchedule, onJoin)
+                        if (wide) HorizontalDivider(Modifier.padding(top = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(Modifier.widthIn(max = 650.dp).fillMaxWidth().height(IntrinsicSize.Min).padding(top = 8.dp, bottom = 24.dp), horizontalArrangement = Arrangement.spacedBy(if (wide) 10.dp else 8.dp)) {
+                            WorkspaceShortcut("Записи и материалы", WorkspaceHeaderIcons.Recordings, { actions.recordings(null) }, Modifier.weight(1f).testTag("meetings-library-shortcut"))
+                            WorkspaceShortcut("Мои папки", MeetingIcons.Folder, onFolders, Modifier.weight(1f).testTag("meetings-folders-shortcut"))
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Мои встречи", Modifier.weight(1f).semantics { heading() }, fontSize = if (wide) 22.sp else 17.sp, lineHeight = if (wide) 33.sp else 26.sp, fontWeight = FontWeight.SemiBold)
+                            Text(meetingZoneLabel(state), Modifier.clip(RoundedCornerShape(6.dp)).clickable(role = Role.Button, onClick = onZone).padding(start = 6.dp, top = 7.dp, bottom = 7.dp).testTag("meeting-zone"),
+                                fontSize = if (wide) 11.sp else 10.sp, lineHeight = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (wide) Row(Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                            Box(Modifier.weight(1f)) { Box(Modifier.widthIn(max = 430.dp).fillMaxWidth()) { MeetingViewTabs(state, actions, expanded) } }
+                            Box(Modifier.width(if (expanded) 320.dp else 260.dp)) { MeetingSearch(query) { query = it } }
+                        } else {
+                            Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(Modifier.weight(1f)) { MeetingSearch(query) { query = it } }
+                                Box {
+                                    OutlinedIconButton(onClick = { filters = true }, shape = RoundedCornerShape(13.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        modifier = Modifier.size(48.dp).testTag("calls-filters")) {
+                                        Icon(MeetingIcons.Filters, "Фильтры встреч", Modifier.size(20.dp))
+                                    }
+                                    if (filterCount > 0) Badge(Modifier.align(Alignment.TopEnd).offset(x = 3.dp, y = (-3).dp),
+                                        containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary) {
+                                        Text(filterCount.toString())
+                                    }
+                                }
                             }
-                            if (filterCount > 0) Badge(Modifier.align(Alignment.TopEnd).offset(x = 3.dp, y = (-3).dp),
-                                containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary) {
-                                Text(filterCount.toString())
-                            }
+                            Spacer(Modifier.height(12.dp))
+                            MeetingViewTabs(state, actions, false)
+                        }
+                        if (wide) MeetingDesktopFilters(state, actions, reset)
+                        else FlowRow(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ScopeDropdown(state.listScope, { actions.listFilter(state.listView, it) }, Modifier, compact = true)
+                            MeetingFilterButton(if (periodSelected) "Период выбран" else "Период",
+                                { filters = true }, Modifier.testTag("meeting-period"), compact = true,
+                                leadingIcon = WorkspaceHeaderIcons.Calendar, selected = periodSelected)
+                            if (filterCount > 0) IconButton(reset, Modifier.testTag("meeting-reset")) { Icon(CallIcons.X, "Сбросить фильтры") }
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
-                    MeetingViewTabs(state, actions, false)
                 }
-                if (wide) MeetingDesktopFilters(state, actions, reset)
-                else FlowRow(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ScopeDropdown(state.listScope, { actions.listFilter(state.listView, it) }, Modifier, compact = true)
-                    MeetingFilterButton(if (periodSelected) "Период выбран" else "Период",
-                        { filters = true }, Modifier.testTag("meeting-period"), compact = true,
-                        leadingIcon = WorkspaceHeaderIcons.Calendar, selected = periodSelected)
-                    if (filterCount > 0) IconButton(reset, Modifier.testTag("meeting-reset")) { Icon(CallIcons.X, "Сбросить фильтры") }
-                }
-                val rows = state.list.data?.items.orEmpty().filter { it.title.contains(query.trim(), ignoreCase = true) }
                 val caption = when (state.listView) {
                     MeetingsView.UPCOMING -> "Предстоящие и без даты"
                     MeetingsView.ACTIVE -> "Встречи в эфире"
                     MeetingsView.PAST -> "Завершённые и отменённые"
                 }
-                Text(
-                    caption + (state.list.data?.let { " · ${rows.size}${if (it.nextCursor != null) "+" else ""}" } ?: ""),
-                    Modifier.fillMaxWidth().padding(top = if (wide) 21.dp else 16.dp, bottom = 10.dp)
-                        .testTag("calls-loaded-count").semantics { contentDescription = "$caption. Загружено: ${rows.size}." },
-                    fontSize = 11.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                MeetingLoadStatus(state.list, actions.refreshList)
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    rows.forEach { MeetingListEntry(it, state, repository.session?.user?.id, actions.open, actions.call, wide) }
+                item("list-caption", contentType = "list-caption") {
+                    Text(
+                        caption + (state.list.data?.let { " · ${rows.size}${if (it.nextCursor != null) "+" else ""}" } ?: ""),
+                        Modifier.fillMaxWidth().padding(top = if (wide) 21.dp else 16.dp, bottom = 10.dp)
+                            .testTag("calls-loaded-count").semantics { contentDescription = "$caption. Загружено: ${rows.size}." },
+                        fontSize = 11.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (state.list.loading || state.list.error != null) {
+                    item("list-status", contentType = "list-status") { MeetingLoadStatus(state.list, actions.refreshList) }
+                }
+                itemsIndexed(rows, key = { _, meeting -> "meeting:${meeting.id}" }, contentType = { _, _ -> "meeting" }) { index, meeting ->
+                    MeetingListEntry(meeting, state.zone, selfId, actions.open, actions.call, wide,
+                        Modifier.padding(top = if (index == 0) 0.dp else 10.dp))
                 }
                 if (rows.isEmpty() && state.list.data != null && !state.list.loading && state.list.error == null) {
-                    Column(Modifier.fillMaxWidth().padding(vertical = 28.dp).testTag("calls-empty"), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                            Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
-                                Icon(WorkspaceHeaderIcons.Calendar, null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
+                    item("list-empty", contentType = "list-empty") {
+                        Column(Modifier.fillMaxWidth().padding(vertical = 28.dp).testTag("calls-empty"), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                                Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
+                                    Icon(WorkspaceHeaderIcons.Calendar, null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
+                                }
                             }
+                            Text(if (query.isNotBlank() || state.listFrom != null || state.listTo != null) "Встречи не найдены" else when (state.listView) { MeetingsView.ACTIVE -> "Сейчас нет активных встреч"; MeetingsView.PAST -> "Здесь будет история встреч"; MeetingsView.UPCOMING -> "Самое время для первой встречи" }, style = MaterialTheme.typography.titleMedium)
+                            Text(if (query.isNotBlank()) "Поиск по загруженным страницам. Можно загрузить следующие." else "Создайте встречу и пригласите коллег по ссылке.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            OutlinedButton(if (query.isNotBlank() || state.listFrom != null || state.listTo != null) reset else onCreate, enabled = !state.actionBusy && !state.creationUncertain) { Text(if (query.isNotBlank() || state.listFrom != null || state.listTo != null) "Сбросить фильтры" else "Создать встречу") }
                         }
-                        Text(if (query.isNotBlank() || state.listFrom != null || state.listTo != null) "Встречи не найдены" else when (state.listView) { MeetingsView.ACTIVE -> "Сейчас нет активных встреч"; MeetingsView.PAST -> "Здесь будет история встреч"; MeetingsView.UPCOMING -> "Самое время для первой встречи" }, style = MaterialTheme.typography.titleMedium)
-                        Text(if (query.isNotBlank()) "Поиск по загруженным страницам. Можно загрузить следующие." else "Создайте встречу и пригласите коллег по ссылке.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        OutlinedButton(if (query.isNotBlank() || state.listFrom != null || state.listTo != null) reset else onCreate, enabled = !state.actionBusy && !state.creationUncertain) { Text(if (query.isNotBlank() || state.listFrom != null || state.listTo != null) "Сбросить фильтры" else "Создать встречу") }
                     }
                 }
-                if (state.list.data?.nextCursor != null) TextButton(actions.moreList, enabled = !state.list.loading, modifier = Modifier.fillMaxWidth().testTag("meeting-more")) { Text("Загрузить ещё") }
-                Spacer(Modifier.height(14.dp))
+                if (state.list.data?.nextCursor != null) item("list-more", contentType = "list-more") {
+                    TextButton(actions.moreList, enabled = !state.list.loading, modifier = Modifier.fillMaxWidth().testTag("meeting-more")) {
+                        Text("Загрузить ещё")
+                    }
+                }
+                item("list-end") { Spacer(Modifier.height(14.dp)) }
             }
         }
     }
@@ -327,8 +352,8 @@ private fun meetingZoneLabel(state: MeetingsUiState): String {
 }
 
 @Composable
-private fun MeetingListEntry(meeting: Meeting, state: MeetingsUiState, selfId: String?, open: (String) -> Unit,
-    join: ((Meeting) -> Unit)?, wide: Boolean) {
+private fun MeetingListEntry(meeting: Meeting, zone: ZoneId, selfId: String?, open: (String) -> Unit,
+    join: ((Meeting) -> Unit)?, wide: Boolean, modifier: Modifier = Modifier) {
     val at = meeting.scheduledAt ?: meeting.startedAt ?: meeting.finishedAt
     val duration = if (meeting.isClosed) {
         if (meeting.startedAt != null && meeting.finishedAt != null) Duration.between(meeting.startedAt, meeting.finishedAt).seconds.takeIf { it >= 0 }?.div(60) else null
@@ -338,11 +363,11 @@ private fun MeetingListEntry(meeting: Meeting, state: MeetingsUiState, selfId: S
     val joinFromTitle = if (meeting.status == "active") join else null
     Surface(onClick = showDetails, shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, if (meeting.status == "active") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth().testTag("meeting-row-${meeting.id}")) {
+        modifier = modifier.fillMaxWidth().testTag("meeting-row-${meeting.id}")) {
         BoxWithConstraints(Modifier.padding(horizontal = if (wide) 20.dp else 12.dp, vertical = 15.dp)) {
             // Give long titles the full card width on narrow screens with enlarged text.
             val stacked = maxWidth / LocalDensity.current.fontScale < 264.dp
-            val date: @Composable () -> Unit = { MeetingDateTile(at, state, wide) }
+            val date: @Composable () -> Unit = { MeetingDateTile(at, zone, wide) }
             val options: @Composable (Modifier) -> Unit = { modifier ->
                 IconButton(showDetails, modifier.size(48.dp).testTag("meeting-options-${meeting.id}")) {
                     Icon(CallIcons.Ellipsis, "Подробнее о встрече", Modifier.size(20.dp))
@@ -400,19 +425,23 @@ private fun MeetingListEntry(meeting: Meeting, state: MeetingsUiState, selfId: S
     }
 }
 
+private val meetingTimeFormat = DateTimeFormatter.ofPattern("HH:mm")
+private val meetingDateFormat = DateTimeFormatter.ofPattern("d MMMM", Locale.forLanguageTag("ru"))
+
 @Composable
-private fun MeetingDateTile(at: Instant?, state: MeetingsUiState, wide: Boolean) {
+private fun MeetingDateTile(at: Instant?, zone: ZoneId, wide: Boolean) {
+    val localTime = remember(at, zone) { at?.atZone(zone) }
     val shape = RoundedCornerShape(10.dp)
     val colors = MaterialTheme.colorScheme
     Column(Modifier.width((if (wide) 85.dp else 72.dp) * LocalDensity.current.fontScale.coerceAtLeast(1f))
         .heightIn(min = if (wide) 64.dp else 60.dp).background(colors.primaryContainer, shape)
         .border(1.dp, colors.secondary.copy(alpha = .36f), shape).padding(horizontal = 7.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) {
-        if (at != null) {
-            Text(at.atZone(state.zone).format(DateTimeFormatter.ofPattern("HH:mm")), fontSize = if (wide) 21.sp else 17.sp,
+        if (localTime != null) {
+            Text(localTime.format(meetingTimeFormat), fontSize = if (wide) 21.sp else 17.sp,
                 lineHeight = if (wide) 26.sp else 21.sp,
                 fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, color = MaterialTheme.colorScheme.primary)
-            Text(at.atZone(state.zone).format(DateTimeFormatter.ofPattern("d MMMM", Locale.forLanguageTag("ru"))), fontSize = if (wide) 11.sp else 10.sp, lineHeight = 14.sp,
+            Text(localTime.format(meetingDateFormat), fontSize = if (wide) 11.sp else 10.sp, lineHeight = 14.sp,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
             Icon(CallIcons.Video, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)

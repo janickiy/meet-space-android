@@ -22,7 +22,12 @@ internal class ScopedCallSignaling(
         }
         override fun onMessage(webSocket: WebSocket, text: String) {
             if (closed.get()) return
-            if (text.length > 1_048_576 || !messages.trySend(text).isSuccess) fail(webSocket, false)
+            if (text.length > 1_048_576) {
+                fail(webSocket, retryable = false)
+            } else if (messages.trySend(text).isFailure) {
+                // Lost signaling cannot be skipped. Rejoin through the engine's bounded retry loop.
+                fail(webSocket, retryable = true)
+            }
         }
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) = fail(webSocket, false)
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {

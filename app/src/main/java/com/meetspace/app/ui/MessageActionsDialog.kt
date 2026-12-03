@@ -24,7 +24,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ClipEntry
-import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -58,7 +57,7 @@ internal fun MessageActionsDialog(
     threadStart: Float,
     close: () -> Unit,
 ) {
-    val clipboard = LocalClipboard.current
+    val clipboard = rememberSensitiveClipboard()
     val scope = rememberCoroutineScope()
     val hostView = LocalView.current
     val hostWindowOrigin = remember(hostView, anchor) {

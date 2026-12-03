@@ -365,6 +365,64 @@ class MessagingViewModelTest {
         assertNull(model.state.value.error); assertNull(model.state.value.notice)
     }
 
+    @Test fun editingThenChangingChatsRestoresTheOriginalComposerDraft() = runTest(dispatcher) {
+        val repository = FakeMessaging()
+        val model = model(repository)
+        model.open("room"); runCurrent()
+        val original = model.state.value.messages.data.orEmpty().single()
+        model.draft("Unsent composer draft")
+        model.edit(original)
+        model.draft("Changes to an existing message")
+        model.open("other"); runCurrent()
+        model.open("room"); runCurrent()
+        assertNull(model.state.value.editing)
+        assertEquals("Unsent composer draft", model.state.value.draft)
+        model.send(); runCurrent()
+        assertEquals("Unsent composer draft", repository.sent.single().second.text)
+        assertTrue(repository.edited.isEmpty())
+    }
+
+    @Test fun cancellingOrSavingAnEditRestoresTheOriginalComposerDraft() = runTest(dispatcher) {
+        for (save in listOf(false, true)) {
+            val repository = FakeMessaging()
+            val model = model(repository)
+            model.open("room"); runCurrent()
+            model.draft("Unsent composer draft")
+            model.upload("notes.txt", "text/plain") { byteArrayOf(1) }
+            runCurrent()
+            model.edit(model.state.value.messages.data.orEmpty().single())
+            model.draft("")
+            model.send(); runCurrent()
+            assertTrue(repository.edited.isEmpty())
+            model.draft("Changes to an existing message")
+            if (save) model.send() else model.cancelCompose()
+            runCurrent()
+            assertNull(model.state.value.editing)
+            assertEquals("Unsent composer draft", model.state.value.draft)
+            assertEquals("notes.txt", model.state.value.attachments.single().filename)
+            assertEquals(if (save) 1 else 0, repository.edited.size)
+            assertTrue(repository.sent.isEmpty())
+            model.send(); runCurrent()
+            assertEquals(listOf("attachment"), repository.sent.single().second.attachmentIds)
+        }
+    }
+
+    @Test fun realtimeDeletionDoesNotTurnEditTextIntoANewMessage() = runTest(dispatcher) {
+        val events = FakeEvents()
+        val repository = FakeMessaging().apply { eventsResult = { events } }
+        val model = model(repository)
+        model.foreground(true)
+        model.open("room"); runCurrent()
+        model.draft("Unsent composer draft")
+        model.edit(model.state.value.messages.data.orEmpty().single())
+        model.draft("Changes to an existing message")
+        events.channel.send(UserEvent("deletion", "message.deleted", conversationId = "room"))
+        runCurrent()
+        assertNull(model.state.value.editing)
+        assertEquals("Unsent composer draft", model.state.value.draft)
+        model.foreground(false); runCurrent()
+    }
+
     @Test fun discardingDuringDurableWriteCannotResurrectTheRowOrSendItLater() = runTest(dispatcher) {
         val memory = MemoryOutgoingMessageStore()
         val gate = CompletableDeferred<Unit>()
@@ -433,6 +491,21 @@ class MessagingViewModelTest {
         model.edit(own); model.draft("Edited"); model.send(); runCurrent()
         assertEquals(Triple("room", own.id, "Edited"), repository.edited.single())
         assertNull(model.state.value.editing)
+    }
+
+    @Test fun messageHistoryRejectsACursorCycleAndStartsFreshForAnotherChat() = runTest(dispatcher) {
+        val repository = FakeMessaging().apply {
+            messageResult = { _, cursor -> MessagePage(emptyList(), if (cursor == "a") "b" else "a") }
+        }
+        val model = model(repository)
+        model.open("room"); runCurrent()
+        repeat(2) { model.actions.moreMessages(); runCurrent() }
+        assertNotNull(model.state.value.messages.error)
+        assertEquals("b", model.state.value.messageCursor)
+        model.open("another"); runCurrent()
+        model.actions.moreMessages(); runCurrent()
+        assertNull(model.state.value.messages.error)
+        assertEquals("b", model.state.value.messageCursor)
     }
 
     @Test fun paginationDeduplicatesMessagesUsingNewestVersionAndRejectsRepeatedCursor() = runTest(dispatcher) {
@@ -660,6 +733,166 @@ class MessagingViewModelTest {
         assertEquals("new", model.state.value.selectedId)
         assertTrue(model.state.value.messages.data!!.all { it.conversationId == "new" })
         assertFalse(model.state.value.sending)
+    }
+
+    @Test fun deniedEventTicketStopsUntilManualRefresh() = runTest(dispatcher) {
+        val repository = FakeMessaging().apply { eventsResult = { throw AppFailure(FailureKind.FORBIDDEN, "Denied") } }
+        val model = model(repository)
+        model.foreground(true); runCurrent()
+        advanceTimeBy(60_000); runCurrent()
+        val ticketOpens = repository.eventOpens
+        val next = FakeEvents()
+        repository.eventsResult = { next }
+        model.refresh(); runCurrent()
+        assertEquals(1, ticketOpens)
+        assertEquals(2, repository.eventOpens)
+        next.channel.send(UserEvent("", "connected")); runCurrent()
+        assertEquals("Обновления подключены", model.state.value.realtimeLabel)
+        model.foreground(false); runCurrent()
+        assertTrue(next.closed)
+    }
+
+    @Test fun silentSocketIsReplacedAfterNetworkLossAndDirectHandover() = runTest(dispatcher) {
+        val sockets = List(3) { FakeEvents() }
+        val repository = FakeMessaging().apply { eventsResult = { sockets[eventOpens - 1] } }
+        val model = model(repository)
+        model.foreground(true); runCurrent()
+        sockets[0].channel.send(UserEvent("", "connected")); runCurrent()
+        model.defaultNetworkChanged(false); runCurrent()
+        assertTrue(sockets[0].closed)
+        assertTrue(model.state.value.realtimeLabel.contains("Нет связи"))
+        model.foreground(true); advanceTimeBy(60_000); runCurrent()
+        assertEquals(1, repository.eventOpens)
+        model.defaultNetworkChanged(true); runCurrent()
+        sockets[1].channel.send(UserEvent("", "connected")); runCurrent()
+        assertEquals("Обновления подключены", model.state.value.realtimeLabel)
+        model.defaultNetworkChanged(true); runCurrent()
+        assertTrue(sockets[1].closed)
+        sockets[2].channel.send(UserEvent("", "connected")); runCurrent()
+        assertEquals(3, repository.eventOpens)
+        assertEquals(3, repository.conversationQueries.size)
+        model.foreground(false); runCurrent()
+        model.defaultNetworkChanged(false); model.defaultNetworkChanged(true); runCurrent()
+        assertTrue(sockets[2].closed)
+        assertEquals(3, repository.eventOpens)
+    }
+
+    @Test fun networkChangeDuringTicketDoesNotAdoptTheObsoleteSocket() = runTest(dispatcher) {
+        val gate = CompletableDeferred<UserEvents>()
+        val old = FakeEvents(); val next = FakeEvents()
+        val repository = FakeMessaging().apply { eventsResult = { if (eventOpens == 1) gate.await() else next } }
+        val model = model(repository)
+        model.defaultNetworkChanged(false)
+        model.foreground(true); runCurrent()
+        assertEquals(0, repository.eventOpens)
+        model.defaultNetworkChanged(true); runCurrent()
+        model.defaultNetworkChanged(false)
+        gate.complete(old); runCurrent()
+        assertTrue(old.closed)
+        assertEquals(1, repository.eventOpens)
+        model.defaultNetworkChanged(true); runCurrent()
+        next.channel.send(UserEvent("", "connected")); runCurrent()
+        assertEquals("Обновления подключены", model.state.value.realtimeLabel)
+        assertEquals(2, repository.eventOpens)
+        model.foreground(false); runCurrent()
+    }
+
+    @Test fun previousSocketFailureCannotOverwriteReconnectedState() = runTest(dispatcher) {
+        val late = CompletableDeferred<UserEvents>()
+        val next = FakeEvents()
+        val repository = FakeMessaging().apply {
+            eventsResult = { if (eventOpens == 1) withContext(NonCancellable) { late.await() } else next }
+        }
+        val model = model(repository)
+        model.foreground(true); runCurrent()
+        model.foreground(false); model.foreground(true); runCurrent()
+        next.channel.send(UserEvent("", "connected")); runCurrent()
+        late.completeExceptionally(UserEventsDisconnected(false)); runCurrent()
+        assertEquals("Обновления подключены", model.state.value.realtimeLabel)
+        assertFalse(next.closed)
+        model.foreground(false); runCurrent()
+    }
+
+    @Test fun duplicateCallEventsReachTheCallOwnerOnceEvenAcrossReconnect() = runTest(dispatcher) {
+        val first = FakeEvents(); val second = FakeEvents()
+        val repository = FakeMessaging().apply { eventsResult = { if (eventOpens == 1) first else second } }
+        val model = model(repository)
+        val received = mutableListOf<String>()
+        model.onCallEvent { received += it.type }
+        model.foreground(true); runCurrent()
+        val update = UserEvent("same", "call.updated", callId = "call")
+        first.channel.send(UserEvent("", "connected")); first.channel.send(update); first.channel.send(update); runCurrent()
+        first.channel.close(UserEventsDisconnected(true)); runCurrent(); advanceTimeBy(2001); runCurrent()
+        second.channel.send(UserEvent("", "connected")); second.channel.send(update); runCurrent()
+        assertEquals(listOf("connected", "call.updated", "connected"), received)
+        model.foreground(false); runCurrent()
+    }
+
+    @Test fun notificationBurstBoundsInboxRefreshAndStopsOnBackground() = runTest(dispatcher) {
+        val events = FakeEvents()
+        val repository = FakeMessaging().apply { eventsResult = { events } }
+        val model = model(repository)
+        model.foreground(true); runCurrent()
+        repeat(31) {
+            events.channel.send(UserEvent("event-$it", "notification.created", notificationId = "notice-$it"))
+            runCurrent()
+        }
+        advanceTimeBy(501); runCurrent()
+        assertEquals(2, repository.notificationQueries.size)
+        assertEquals(1, repository.conversationQueries.size)
+        events.channel.send(UserEvent("last", "message.created")); runCurrent()
+        events.channel.close(UserEventsDisconnected(true)); runCurrent()
+        model.foreground(false); runCurrent()
+        advanceTimeBy(60_000); runCurrent()
+        assertEquals(1, repository.eventOpens)
+        assertEquals(1, repository.conversationQueries.size)
+        assertEquals(2, repository.notificationQueries.size)
+    }
+
+    @Test fun rateLimitedTicketWaitsAndDoesNotReconnectInBackground() = runTest(dispatcher) {
+        val repository = FakeMessaging().apply { eventsResult = { throw AppFailure(FailureKind.RATE_LIMITED, "Busy") } }
+        val model = model(repository)
+        model.foreground(true); runCurrent()
+        advanceTimeBy(20_000); runCurrent()
+        val earlyOpens = repository.eventOpens
+        advanceTimeBy(10_001); runCurrent()
+        model.foreground(false); runCurrent()
+        assertEquals(1, earlyOpens)
+        assertEquals(2, repository.eventOpens)
+        advanceTimeBy(60_000); runCurrent()
+        assertEquals(2, repository.eventOpens)
+    }
+
+    @Test fun repeatedShortConnectionsBackOffWithOneOwnerAndStopOnBackground() = runTest(dispatcher) {
+        val opened = mutableListOf<Long>()
+        val sessions = mutableListOf<FakeEvents>()
+        val repository = FakeMessaging().apply {
+            eventsResult = {
+                opened += testScheduler.currentTime
+                FakeEvents().also {
+                    sessions += it
+                    it.channel.send(UserEvent("", "connected"))
+                    it.channel.close(UserEventsDisconnected(true))
+                }
+            }
+        }
+        val model = model(repository)
+        repeat(3) { model.foreground(true) }
+        runCurrent(); advanceTimeBy(90_000); runCurrent()
+        model.foreground(false); runCurrent()
+        val attempts = opened.size
+        val queries = repository.conversationQueries.size
+        advanceTimeBy(60_000); runCurrent()
+        assertEquals(attempts, opened.size)
+        assertEquals(queries, repository.conversationQueries.size)
+        assertEquals(attempts, queries)
+        assertTrue(sessions.all { it.closed })
+        assertTrue("Expected one bounded reconnect loop: $opened", attempts in 7..8)
+        val windows = listOf(2_000L, 4_000L, 8_000L, 16_000L)
+        opened.zipWithNext().forEachIndexed { index, (from, to) ->
+            val ceiling = windows.getOrElse(index) { 30_000L }
+            assertTrue("Unexpected retry time: $opened", to - from in ceiling * 3 / 4..ceiling)
+        }
     }
 
     @Test fun websocketReconnectUsesNewSessionAndDeduplicatesInvalidations() = runTest(dispatcher) {

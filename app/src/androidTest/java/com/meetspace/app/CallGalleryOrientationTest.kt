@@ -33,7 +33,7 @@ class CallGalleryOrientationTest {
         var viewport by mutableStateOf(DpSize(1194.dp, 834.dp))
         val restoration = StateRestorationTester(compose)
         restoration.setContent {
-            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(viewport)) {
+            CallTestViewport(viewport) {
                 MeetSpaceTheme { CallScreen(state(), details = CallUiDetails(chat = CallTextPanelState(canSend = true))) }
             }
         }
@@ -43,6 +43,9 @@ class CallGalleryOrientationTest {
         compose.onNodeWithTag("call-layout-gallery").assertIsSelected()
         assertPair(stacked = true)
         capture("portrait-gallery")
+        compose.runOnIdle { viewport = DpSize(834.dp, 844.dp) }
+        assertPair(stacked = true)
+        compose.runOnIdle { viewport = DpSize(834.dp, 1194.dp) }
 
         // The stage also becomes tall/narrow when the tablet side panel opens.
         compose.onNodeWithTag("call-chat").performClick()
@@ -71,7 +74,7 @@ class CallGalleryOrientationTest {
             CallParticipant("self", "Александр", true, true, false),
         ))
         restoration.setContent {
-            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(viewport)) {
+            CallTestViewport(viewport) {
                 MeetSpaceTheme { CallScreen(state().copy(participants = roster)) }
             }
         }
@@ -101,7 +104,7 @@ class CallGalleryOrientationTest {
     @Test fun speakerPairKeepsEqualTilesAndAlignsWithControlsAfterRotation() {
         var viewport by mutableStateOf(DpSize(720.dp, 1024.dp))
         compose.setContent {
-            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(viewport)) {
+            CallTestViewport(viewport) {
                 MeetSpaceTheme { CallScreen(state(), details = CallUiDetails(chat = CallTextPanelState(canSend = true))) }
             }
         }
@@ -174,7 +177,14 @@ class CallGalleryOrientationTest {
         val remote = bounds("call-participant-remote")
         val self = bounds("call-participant-self")
         assertFitted(remote); assertFitted(self)
-        assertEquals((remote.right - remote.left).value, (self.right - self.left).value, 1f)
+        // ForcedSize can reduce the effective density on a narrow device. A row distributing
+        // an odd number of physical pixels may give its two tiles widths that differ by one.
+        val density = compose.onNodeWithTag("call-participant-remote", useUnmergedTree = true)
+            .fetchSemanticsNode().layoutInfo.density
+        with(density) {
+            assertEquals("Equal tile widths within one pixel", (remote.right - remote.left).roundToPx().toFloat(),
+                (self.right - self.left).roundToPx().toFloat(), 1f)
+        }
         if (stacked) {
             assertTrue("Portrait participants must be one above the other", remote.bottom < self.top)
             assertEquals(remote.left.value, self.left.value, 1f)

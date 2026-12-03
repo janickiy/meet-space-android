@@ -22,7 +22,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -38,12 +37,12 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
@@ -67,6 +66,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.meetspace.app.AvatarImage
 import com.meetspace.app.CallPermissionRequest
 import com.meetspace.app.ScreenShareService
@@ -126,8 +126,8 @@ fun CallHost(engine: CallEngine, state: CallState, onWorkspaceTab: ((WorkspaceTa
     }
     BackHandler(onBack = leaveCall)
     fun join(devices: CallJoinDevices) {
-        if (state.microphone != devices.microphone) engine.microphone(devices.microphone)
-        if (state.camera != devices.camera) engine.camera(devices.camera)
+        if (state.microphone != devices.microphone) engine.microphone(devices.microphone, expectedConferenceId = state.conferenceId)
+        if (state.camera != devices.camera) engine.camera(devices.camera, expectedConferenceId = state.conferenceId)
         engine.connect()
     }
     val joinPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -146,17 +146,17 @@ fun CallHost(engine: CallEngine, state: CallState, onWorkspaceTab: ((WorkspaceTa
         if (state.phase == CallPhase.CONNECTED && !routeChosen) {
             preferredAudioRoute(preferences.speaker, state.routes)?.let { preferred ->
                 routeChosen = true
-                if (!preferred.selected) engine.audioRoute(preferred.id)
+                if (!preferred.selected) engine.audioRoute(preferred.id, expectedConferenceId = state.conferenceId)
             }
         }
     }
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (!microphoneRequest.consume(currentAuthScope, engine.state.value, foreground())) return@rememberLauncherForActivityResult
-        if (it) engine.microphone(true) else engine.message("Микрофон выключен. Доступ можно разрешить в настройках Android.")
+        if (it) engine.microphone(true, expectedConferenceId = state.conferenceId) else engine.message("Микрофон выключен. Доступ можно разрешить в настройках Android.")
     }
     val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (!cameraRequest.consume(currentAuthScope, engine.state.value, foreground())) return@rememberLauncherForActivityResult
-        if (it) engine.camera(true) else engine.message("Камера выключена. Доступ можно разрешить в настройках Android.")
+        if (it) engine.camera(true, expectedConferenceId = state.conferenceId) else engine.message("Камера выключена. Доступ можно разрешить в настройках Android.")
     }
     val bluetooth = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { engine.refreshAudioRoutes() }
     val projection = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -186,14 +186,14 @@ fun CallHost(engine: CallEngine, state: CallState, onWorkspaceTab: ((WorkspaceTa
     CallScreen(state, onWorkspaceTab = onWorkspaceTab, profileLabel = profileLabel, profileUser = profileUser, devicePreferences = preferences, updateDevicePreferences = updatePreferences, joinPending = pendingJoin, details = details, panelActions = panelActions, recordingActions = recordingActions,
         microphone = {
             microphoneEdited = true
-            if (state.microphone) engine.microphone(false)
-            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) engine.microphone(true)
+            if (state.microphone) engine.microphone(false, expectedConferenceId = state.conferenceId)
+            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) engine.microphone(true, expectedConferenceId = state.conferenceId)
             else if (foreground() && microphoneRequest.begin(currentAuthScope, state)) micPermission.launch(Manifest.permission.RECORD_AUDIO)
         },
         camera = {
             cameraEdited = true
-            if (state.camera) engine.camera(false)
-            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) engine.camera(true)
+            if (state.camera) engine.camera(false, expectedConferenceId = state.conferenceId)
+            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) engine.camera(true, expectedConferenceId = state.conferenceId)
             else if (foreground() && cameraRequest.begin(currentAuthScope, state)) cameraPermission.launch(Manifest.permission.CAMERA)
         },
         share = {
@@ -219,9 +219,11 @@ fun CallHost(engine: CallEngine, state: CallState, onWorkspaceTab: ((WorkspaceTa
                 pendingJoin = true; joinMicrophone = devices.microphone; joinCamera = devices.camera
                 joinPermissions.launch(permissions.toTypedArray())
             }
-        }, leave = leaveCall, switchCamera = engine::switchCamera, reconnect = engine::reconnectMeeting,
+        }, leave = leaveCall, switchCamera = { engine.switchCamera(expectedConferenceId = state.conferenceId) }, reconnect = engine::reconnectMeeting,
         localMicrophoneLevel = engine.localMicrophoneLevel,
-        route = { routeChosen = true; engine.audioRoute(it) },
+        microphoneLevels = engine.microphoneLevels.collectAsStateWithLifecycle(initialValue = emptyMap()),
+        latestMicrophoneLevels = { engine.state.value.microphoneLevels },
+        route = { routeChosen = true; engine.audioRoute(it, expectedConferenceId = state.conferenceId) },
         refreshRoutes = {
             if (Build.VERSION.SDK_INT >= 31 && ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) bluetooth.launch(Manifest.permission.BLUETOOTH_CONNECT)
             else engine.refreshAudioRoutes()
@@ -262,6 +264,8 @@ fun CallScreen(
     updateDevicePreferences: ((AccountDevicePreferences) -> Unit)? = null,
     reconnect: () -> Unit = {},
     localMicrophoneLevel: StateFlow<Float>? = null,
+    microphoneLevels: State<Map<String, Float>>? = null,
+    latestMicrophoneLevels: (() -> Map<String, Float>)? = null,
 ) {
     var selectedPanel by rememberSaveable(state.conferenceId) { mutableStateOf<CallPanel?>(null) }
     var settings by rememberSaveable(state.conferenceId) { mutableStateOf(false) }
@@ -316,7 +320,8 @@ fun CallScreen(
                             val columns = if (panel != null && viewportWidth <= 1050.dp) 2 else 4
                             Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                                 CallStage(state, phone, columns, Modifier.weight(1f), devicePreferences, stageContentOverride, sharePreviewName,
-                                    selfRole = details.room.self?.role, localMicrophoneLevel = localMicrophoneLevel, wide = true,
+                                    selfRole = details.room.self?.role, localMicrophoneLevel = localMicrophoneLevel,
+                                    microphoneLevels = microphoneLevels, latestMicrophoneLevels = latestMicrophoneLevels, wide = true,
                                     shortLandscape = shortLandscape, landscapeViewport = landscapeViewport, layout = layout, selectLayout = { chosenLayout = it },
                                     pinnedId = pinnedParticipant, pin = ::pinParticipant)
                                 if (panel != null) CallPanelContent(panel, state, details, panelActions, close, ::openPanel,
@@ -330,7 +335,8 @@ fun CallScreen(
                             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 if (showStage) CallStage(state, phone, if (phone || panel != null) 2 else 4, Modifier.weight(stageWeight).fillMaxWidth(),
                                     devicePreferences, stageContentOverride, sharePreviewName, selfRole = details.room.self?.role,
-                                    localMicrophoneLevel = localMicrophoneLevel, wide = false, shortLandscape = shortLandscape,
+                                    localMicrophoneLevel = localMicrophoneLevel, microphoneLevels = microphoneLevels,
+                                    latestMicrophoneLevels = latestMicrophoneLevels, wide = false, shortLandscape = shortLandscape,
                                     landscapeViewport = landscapeViewport, layout = layout,
                                     selectLayout = { chosenLayout = it }, pinnedId = pinnedParticipant, pin = ::pinParticipant)
                                 if (panel != null) CallPanelContent(panel, state, details, panelActions, close, ::openPanel,
@@ -666,7 +672,7 @@ private fun CallError(state: CallState) {
 @Composable
 private fun CallStage(state: CallState, phone: Boolean, columns: Int, modifier: Modifier, preferences: AccountDevicePreferences,
     stageContentOverride: (@Composable () -> Unit)?, sharePreviewName: String?, selfRole: String?, localMicrophoneLevel: StateFlow<Float>?,
-    wide: Boolean, shortLandscape: Boolean, landscapeViewport: Boolean, layout: CallVideoLayout, selectLayout: (CallVideoLayout) -> Unit, pinnedId: String?, pin: (String?) -> Unit) {
+    microphoneLevels: State<Map<String, Float>>?, latestMicrophoneLevels: (() -> Map<String, Float>)?, wide: Boolean, shortLandscape: Boolean, landscapeViewport: Boolean, layout: CallVideoLayout, selectLayout: (CallVideoLayout) -> Unit, pinnedId: String?, pin: (String?) -> Unit) {
     val screen = if (preferences.hideParticipantVideo) null else state.videos.firstOrNull { it.screen }
     val sharedFeed = screen?.feed ?: state.localScreen
     val hasScreen = sharedFeed != null || stageContentOverride != null
@@ -681,7 +687,7 @@ private fun CallStage(state: CallState, phone: Boolean, columns: Int, modifier: 
             state.microphone, 3, name, selfRole)
     } else null
     if (!hasScreen) {
-        CallCameraStage(state, remoteTiles + listOfNotNull(self), modifier, wide, shortLandscape, landscapeViewport, layout, selectLayout, pinnedId, pin, localMicrophoneLevel)
+        CallCameraStage(state, remoteTiles + listOfNotNull(self), modifier, wide, shortLandscape, landscapeViewport, layout, selectLayout, pinnedId, pin, localMicrophoneLevel, microphoneLevels, latestMicrophoneLevels)
         return
     }
     // Keep the local participant in the first four visible tiles during screen sharing.
@@ -710,7 +716,7 @@ private fun CallStage(state: CallState, phone: Boolean, columns: Int, modifier: 
                     items(tiles, key = { it.id }) { tile ->
                         VideoTile(tile, state, phone,
                             Modifier.fillMaxWidth().height(tileHeight.coerceAtMost(stageHeight)), compact = true,
-                            liveLevel = localMicrophoneLevel.takeIf { tile.id == "self" })
+                            liveLevel = localMicrophoneLevel.takeIf { tile.id == "self" }, microphoneLevels = microphoneLevels)
                     }
                 }
             }
@@ -722,7 +728,7 @@ private fun CallStage(state: CallState, phone: Boolean, columns: Int, modifier: 
                     horizontalArrangement = Arrangement.spacedBy(gap), verticalArrangement = Arrangement.spacedBy(gap)) {
                     items(tiles, key = { it.id }) { tile ->
                         VideoTile(tile, state, phone, Modifier.height(tileHeight).fillMaxWidth(), compact = true,
-                            liveLevel = localMicrophoneLevel.takeIf { tile.id == "self" })
+                            liveLevel = localMicrophoneLevel.takeIf { tile.id == "self" }, microphoneLevels = microphoneLevels)
                     }
                 }
             }
@@ -732,12 +738,18 @@ private fun CallStage(state: CallState, phone: Boolean, columns: Int, modifier: 
 
 @Composable
 private fun CallCameraStage(state: CallState, tiles: List<VideoTileItem>, modifier: Modifier, wide: Boolean, shortLandscape: Boolean, landscapeViewport: Boolean, layout: CallVideoLayout,
-    selectLayout: (CallVideoLayout) -> Unit, pinnedId: String?, pin: (String?) -> Unit, localMicrophoneLevel: StateFlow<Float>?) {
+    selectLayout: (CallVideoLayout) -> Unit, pinnedId: String?, pin: (String?) -> Unit, localMicrophoneLevel: StateFlow<Float>?,
+    microphoneLevels: State<Map<String, Float>>?, latestMicrophoneLevels: (() -> Map<String, Float>)?) {
     var lastSpeakerId by remember(state.conferenceId) { mutableStateOf<String?>(null) }
     val lastSpeaker = tiles.firstOrNull { it.id == lastSpeakerId && state.canSpeak(it.participantId) }
     // Hold the current speaker while they are still talking, even if levels briefly cross.
     val active = lastSpeaker?.takeIf { state.isSpeaking(it.participantId) }
-        ?: tiles.asSequence().filter { state.isSpeaking(it.participantId) }.maxByOrNull { state.microphoneLevel(it.participantId) }
+        ?: Snapshot.withoutReadObservation {
+            // The lifecycle collector can still be starting when this stage is first shown.
+            val levels = latestMicrophoneLevels?.invoke() ?: microphoneLevels?.value
+            tiles.asSequence().filter { state.isSpeaking(it.participantId) }
+                .maxByOrNull { levels?.get(it.participantId) ?: state.microphoneLevel(it.participantId) }
+        }
     LaunchedEffect(active?.id) { if (active != null) lastSpeakerId = active.id }
     val pinned = tiles.firstOrNull { it.id == pinnedId }
     LaunchedEffect(pinnedId, pinned?.id, state.phase) {
@@ -756,9 +768,10 @@ private fun CallCameraStage(state: CallState, tiles: List<VideoTileItem>, modifi
                     Icon(CallIcons.Users, null, Modifier.size(44.dp), tint = CallMuted)
                     Text("Ждём других участников", color = CallMuted, modifier = Modifier.padding(16.dp), textAlign = TextAlign.Center)
                 }
-                layout == CallVideoLayout.GALLERY -> CallCameraGallery(state, tiles, maxWidth, maxHeight, wide, shortLandscape, pin, localMicrophoneLevel)
+                layout == CallVideoLayout.GALLERY -> CallCameraGallery(state, tiles, maxWidth, maxHeight, wide,
+                    shortLandscape, landscapeViewport, pin, localMicrophoneLevel, microphoneLevels)
                 else -> CallCameraSpeaker(state, featured, tiles.filter { it.id != featured.id }, maxWidth, maxHeight, wide, shortLandscape, landscapeViewport,
-                    pin, if (pinned != null) ({ pin(null) }) else null, localMicrophoneLevel)
+                    pin, if (pinned != null) ({ pin(null) }) else null, localMicrophoneLevel, microphoneLevels)
             }
         }
     }
@@ -917,27 +930,31 @@ internal data class VideoTileItem(val id: String, val participantId: String, val
 
 @Composable
 internal fun VideoTile(tile: VideoTileItem, state: CallState, phone: Boolean, modifier: Modifier, compact: Boolean = false, fillStage: Boolean = false,
-    liveLevel: StateFlow<Float>? = null, fitVideo: Boolean = false, gallery: Boolean = false, onSelect: (() -> Unit)? = null) {
+    liveLevel: StateFlow<Float>? = null, fitVideo: Boolean = false, gallery: Boolean = false,
+    microphoneLevels: State<Map<String, Float>>? = null, onSelect: (() -> Unit)? = null) {
     val tag = "call-participant-${tile.id}"
     val speaking = state.isSpeaking(tile.participantId)
-    val level = state.microphoneLevel(tile.participantId)
     val remote = tile.id != "self"
-    // Received PCM peaks arrive at the same cadence as the live local meter.
-    val remoteFill = if (remote && state.canSpeak(tile.participantId) && tile.microphone) microphoneFillFraction(level) else 0f
-    val borderColor = when {
-        remoteFill > 0f -> lerp(CallBorder, SpeakingGreen, .5f + .5f * remoteFill)
-        !remote && speaking -> SpeakingGreen
-        else -> CallBorder
+    val canShowPeak = remote && tile.microphone && state.canSpeak(tile.participantId)
+    val fallbackRms = if (microphoneLevels == null) state.microphoneLevel(tile.participantId) else 0f
+    val remoteFill: () -> Float = remember(canShowPeak, microphoneLevels, tile.participantId, fallbackRms) {
+        val peak = derivedStateOf(structuralEqualityPolicy()) {
+            if (canShowPeak) microphoneFillFraction(microphoneLevels?.value?.get(tile.participantId) ?: fallbackRms)
+            else 0f
+        }
+        peak::value
     }
-    val borderWidth = if (!remote && speaking) 2.dp else 1.dp + remoteFill.dp
-    val shape = RoundedCornerShape(when {
+    val corner = when {
         gallery || compact && onSelect == null -> 15.dp
         fitVideo && !compact -> 13.dp
         else -> 10.dp
-    })
+    }
+    val shape = RoundedCornerShape(corner)
+    val border = if (remote) Modifier.remoteSpeakingBorder(CallBorder, corner, remoteFill)
+        else Modifier.border(if (speaking) 2.dp else 1.dp, if (speaking) SpeakingGreen else CallBorder, shape)
     val action = if (onSelect == null) Modifier else Modifier.clickable(onClickLabel = "Показать крупно", role = Role.Button, onClick = onSelect)
     Box(modifier.testTag(tag).speakingStatus(speaking).clip(shape).background(if (speaking) SpeakingBackground else CallTileColor)
-        .border(borderWidth, borderColor, shape).then(action)) {
+        .then(border).then(action)) {
         if (tile.feed == null) {
             if (gallery) BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 val avatarSize = (maxWidth * .24f).coerceIn(36.dp, 76.dp).coerceAtMost(maxHeight * .7f)
@@ -974,7 +991,7 @@ internal fun VideoTile(tile: VideoTileItem, state: CallState, phone: Boolean, mo
             when {
                 !tile.microphone -> Icon(CallIcons.MicOff, "Без звука", micModifier, tint = micTint)
                 remote -> MicrophoneFillIcon(remoteFill, micTint, micLabel, micModifier)
-                else -> MicrophoneLevelIcon(level, state.phase == CallPhase.CONNECTED, micTint, micLabel, micModifier, liveLevel = liveLevel)
+                else -> MicrophoneLevelIcon(state.microphoneLevel(tile.participantId), state.phase == CallPhase.CONNECTED, micTint, micLabel, micModifier, liveLevel = liveLevel)
             }
         }
     }
@@ -983,20 +1000,25 @@ internal fun VideoTile(tile: VideoTileItem, state: CallState, phone: Boolean, mo
 /** Keep each renderer tied to its actual native feed across navigation and rotation. */
 @Composable
 internal fun VideoContent(feed: VideoFeed, fit: Boolean, modifier: Modifier = Modifier.fillMaxSize()) {
-    key(feed) {
-        var renderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
+    key(feed, fit) {
         AndroidView(factory = { context -> SurfaceViewRenderer(context).apply {
-            init(feed.eglContext, null)
-            if (fit) {
-                // With exact bounds SurfaceViewRenderer overrides its fitted size.
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+            try {
+                init(feed.eglContext, null)
+                if (fit) {
+                    // With exact bounds SurfaceViewRenderer overrides its fitted size.
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+                }
+                setScalingType(if (fit) RendererCommon.ScalingType.SCALE_ASPECT_FIT else RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                setEnableHardwareScaler(true)
+                feed.attach(this)
+            } catch (error: Exception) {
+                // AndroidView cannot call onRelease when its factory fails.
+                release()
+                throw error
             }
-            setScalingType(if (fit) RendererCommon.ScalingType.SCALE_ASPECT_FIT else RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-            setEnableHardwareScaler(true)
-            renderer = this
-            feed.attach(this)
-        } }, modifier = modifier)
-        DisposableEffect(feed) { onDispose { renderer?.let { feed.detach(it); it.release() }; renderer = null } }
+        } }, onRelease = { renderer ->
+            try { feed.detach(renderer) } finally { renderer.release() }
+        }, modifier = modifier)
     }
 }
 
@@ -1007,34 +1029,6 @@ private fun CallAvatar(name: String, modifier: Modifier, fontSize: TextUnit = 14
     Box(modifier.clip(CircleShape).background(background), contentAlignment = Alignment.Center) {
         Text(name.trim().split(Regex("\\s+")).filter(String::isNotBlank).take(2).mapNotNull { it.firstOrNull()?.uppercaseChar() }.joinToString(""),
             color = foreground, fontSize = fontSize, lineHeight = fontSize * 1.35f, fontWeight = FontWeight.SemiBold)
-    }
-}
-
-@Composable
-private fun ParticipantPanel(state: CallState, modifier: Modifier, close: () -> Unit, phone: Boolean = false) {
-    val shape = RoundedCornerShape(if (phone) 23.dp else 24.dp)
-    val colors = MaterialTheme.colorScheme
-    val others = state.participants.filter { it.id != state.participantId }
-    val ordered = others + state.participants.filter { it.id == state.participantId }
-    Column(modifier.clip(shape).background(colors.surface).border(1.dp, colors.outlineVariant, shape).testTag("call-participants-panel").padding(if (phone) 21.dp else 24.dp)) {
-        Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Участники · ${state.participants.size}", Modifier.weight(1f).semantics { heading() }, fontSize = if (phone) 20.sp else 21.sp, lineHeight = 30.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
-            IconButton(close, Modifier.size(48.dp).testTag("call-panel-close")) { Icon(CallIcons.X, "Закрыть участников", Modifier.size(20.dp), tint = colors.onSurfaceVariant) }
-        }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-            if (state.participants.isEmpty()) item { Text("Список участников обновляется", color = colors.onSurfaceVariant, fontSize = 13.sp) }
-            items(ordered, key = { it.id }) { person ->
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val tone = if (person.id == state.participantId) 3 else others.indexOf(person) % 3
-                    CallAvatar(person.name, Modifier.size(40.dp), tone = tone)
-                    Column(Modifier.weight(1f)) {
-                        Text(if (person.id == state.participantId) "Вы" else person.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, lineHeight = 21.sp, color = colors.onSurface)
-                        Text(if (!person.online) "Не в сети" else if (state.microphoneEnabled(person.id)) "Микрофон включён" else "Микрофон выключен", color = colors.onSurfaceVariant, fontSize = 13.sp, lineHeight = 22.sp)
-                    }
-                    Icon(if (state.microphoneEnabled(person.id)) CallIcons.Mic else CallIcons.MicOff, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-                }
-            }
-        }
     }
 }
 

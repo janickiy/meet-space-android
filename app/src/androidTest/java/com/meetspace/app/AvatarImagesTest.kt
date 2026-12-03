@@ -66,11 +66,12 @@ class AvatarImagesTest {
                 setAttribute(ExifInterface.TAG_GPS_LATITUDE, "55/1,45/1,0/1")
                 saveAttributes()
             }
-            val encoded = normalizeAvatarImage(source.readBytes())
+            val decoded = decodeAvatarCropSource(source.readBytes())
+            val encoded = try { exportAvatarCrop(decoded, AvatarCrop()) } finally { decoded.recycle() }
             assertTrue(encoded.size in 1..2 * 1024 * 1024)
             val result = BitmapFactory.decodeByteArray(encoded, 0, encoded.size)
             try {
-                assertTrue(result.width <= 512)
+                assertEquals(512, result.width)
                 assertEquals(result.width, result.height)
                 assertTrue(Color.blue(result.getPixel(result.width / 4, result.height / 2)) > 180)
                 assertTrue(Color.red(result.getPixel(result.width * 3 / 4, result.height / 2)) > 180)
@@ -85,11 +86,43 @@ class AvatarImagesTest {
         } finally { bitmap.recycle(); source.delete() }
     }
 
-    @Test fun malformedAndOversizedInputsCannotBeUploaded() {
-        listOf(byteArrayOf(), byteArrayOf(1, 2, 3), ByteArray(20 * 1024 * 1024 + 1)).forEach { input ->
-            try { normalizeAvatarImage(input); fail("Expected a rejected image") }
+    @Test fun pickerAndDecoderShareTheSameInputLimit() = runBlocking {
+        val bytes = ByteArray(MAX_AVATAR_CROP_INPUT_BYTES + 1)
+        assertEquals(MAX_AVATAR_CROP_INPUT_BYTES, readAvatarInput(bytes.inputStream(0, MAX_AVATAR_CROP_INPUT_BYTES)).size)
+        for (input in listOf(byteArrayOf(), bytes)) {
+            try { readAvatarInput(input.inputStream()); fail("Expected a rejected image") }
             catch (_: IllegalArgumentException) { }
         }
+    }
+
+    @Test fun exifTransformsPreservePixelOrderAndReleaseOnlyReplacedBitmaps() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val source = File.createTempFile("orientation-", ".jpg", context.cacheDir)
+        val colors = intArrayOf(Color.RED, Color.GREEN, Color.BLUE, Color.YELLOW, Color.MAGENTA, Color.CYAN)
+        // Each string is the expected row-major order of a 3 × 2 image after the EXIF transform.
+        val expected = listOf("012345", "210543", "543210", "345012", "031425", "304152", "524130", "251403")
+        try {
+            source.writeBytes(jpeg(Color.GRAY))
+            expected.forEachIndexed { index, order ->
+                val orientation = index + 1
+                ExifInterface(source.path).apply {
+                    setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
+                    saveAttributes()
+                }
+                val decoded = Bitmap.createBitmap(colors, 3, 2, Bitmap.Config.ARGB_8888)
+                val result = decoded.orientFromExif(source.readBytes())
+                try {
+                    assertEquals(orientation != ExifInterface.ORIENTATION_NORMAL, decoded.isRecycled)
+                    assertFalse(result.isRecycled)
+                    assertEquals(if (orientation <= 4) 3 else 2, result.width)
+                    assertEquals(6, result.width * result.height)
+                    order.forEachIndexed { pixel, digit ->
+                        assertEquals("EXIF $orientation at $pixel", colors[digit.digitToInt()],
+                            result.getPixel(pixel % result.width, pixel / result.width))
+                    }
+                } finally { result.recycle() }
+            }
+        } finally { source.delete() }
     }
 
     private fun jpeg(color: Int): ByteArray {

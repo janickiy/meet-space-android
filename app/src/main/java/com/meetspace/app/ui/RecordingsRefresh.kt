@@ -13,7 +13,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
@@ -28,7 +27,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -153,27 +151,46 @@ internal fun RecordingLibraryContent(
     val scoped = initialMeetingId.isNotEmpty()
     val library = state.library
     val currentMeeting = state.meeting.data?.takeIf { it.id == initialMeetingId }
-    val all: List<Pair<Meeting?, Recording>> = if (scoped) {
-        state.recordings.data?.items.orEmpty().filter { record ->
-            record.conferenceId == initialMeetingId && (record.status !in setOf("ready", "partial_ready") ||
-                record.playable || record.files.any { it.type == "tracks_archive" && it.available })
-        }.map { currentMeeting to it }
-    } else library.meetings.flatMap { row -> row.recordings.data?.items.orEmpty().map { row.meeting to it } }
-    val inTab = all.filter { (_, record) -> (record.status !in finishedRecordingStates) == live }
-    val cutoff = if (period == 0) null else Instant.now().minusSeconds(period * 86400L)
+    val scopedRecords = state.recordings.data?.items
+    val all: List<Pair<Meeting?, Recording>> = remember(initialMeetingId, currentMeeting, scopedRecords, library.meetings) {
+        if (scoped) {
+            scopedRecords.orEmpty().mapNotNull { record ->
+                val available = record.status != "ready" && record.status != "partial_ready" ||
+                    record.playable || record.files.any { it.type == "tracks_archive" && it.available }
+                if (record.conferenceId == initialMeetingId && available) currentMeeting to record else null
+            }
+        } else {
+            library.meetings.flatMap { row -> row.recordings.data?.items.orEmpty().map { row.meeting to it } }
+        }
+    }
+    val ordered = remember(all, live, meeting, oldest) {
+        val byDate = compareBy<Pair<Meeting?, Recording>> { (_, record) -> record.startedAt ?: record.createdAt }
+        all.filter { (_, record) ->
+            (record.status !in finishedRecordingStates) == live && (meeting.isEmpty() || meeting == record.conferenceId)
+        }.sortedWith(if (oldest) byDate else byDate.reversed())
+    }
     val text = query.trim()
-    val matching = inTab.filter { (info, record) ->
-        val date = record.startedAt ?: record.createdAt
-        (meeting.isEmpty() || meeting == record.conferenceId) && (cutoff == null || date >= cutoff) &&
-            (text.isEmpty() || info?.title?.contains(text, true) == true || recordingKind(record).contains(text, true) ||
-                recordingTime(date).contains(text, true))
-    }.sortedWith(compareBy<Pair<Meeting?, Recording>> { it.second.startedAt ?: it.second.createdAt }.let { if (oldest) it else it.reversed() })
-    val meetingChoices = listOf("" to "Все встречи") + if (scoped) {
-        listOf(initialMeetingId to (currentMeeting?.title ?: "Текущая встреча"))
-    } else {
-        library.meetings.filter { row -> row.meeting.id == meeting ||
-            row.recordings.data?.items.orEmpty().any { (it.status !in finishedRecordingStates) == live } }
-            .map { it.meeting.id to it.meeting.title }
+    val zone = ZoneId.systemDefault()
+    val textMatches = remember(ordered, text, zone) {
+        if (text.isEmpty()) ordered else ordered.filter { (info, record) ->
+            info?.title?.contains(text, true) == true || recordingKind(record).contains(text, true) ||
+                recordingTime(record.startedAt ?: record.createdAt, zone).contains(text, true)
+        }
+    }
+    val cutoff = if (period == 0) null else Instant.now().minusSeconds(period * 86400L)
+    val matching = remember(textMatches, cutoff) {
+        if (cutoff == null) textMatches else textMatches.filter { (_, record) ->
+            (record.startedAt ?: record.createdAt) >= cutoff
+        }
+    }
+    val meetingChoices = remember(initialMeetingId, currentMeeting, library.meetings, meeting, live) {
+        listOf("" to "Все встречи") + if (scoped) {
+            listOf(initialMeetingId to (currentMeeting?.title ?: "Текущая встреча"))
+        } else {
+            library.meetings.filter { row -> row.meeting.id == meeting ||
+                row.recordings.data?.items.orEmpty().any { (it.status !in finishedRecordingStates) == live } }
+                .map { it.meeting.id to it.meeting.title }
+        }
     }
     val loading = if (scoped) state.recordings.loading else library.loading
     val refresh = if (scoped) actions.refreshRecordings else actions.refreshLibrary
@@ -191,6 +208,7 @@ internal fun RecordingLibraryContent(
         val large = roomy && (maxWidth + 96.dp) / scale > 1000.dp
         val columns = if (!grid) 1 else if (large) 3 else if (roomy) 2 else 1
         val gap = if (grid) 16.dp else 12.dp
+        val rows = remember(matching, columns) { matching.chunked(columns) }
         val colors = MaterialTheme.colorScheme
         PullToRefreshBox(isRefreshing = loading, onRefresh = { if (!loading) refresh() }, modifier = Modifier.fillMaxSize()) {
             LazyColumn(Modifier.fillMaxSize().testTag(libraryTag).semantics {
@@ -269,7 +287,7 @@ internal fun RecordingLibraryContent(
                     if (state.recordings.error != null) item { RecordingLoad(state.recordings, refresh) }
                 } else if (library.error != null) item { RecordingLoad(RecordingsLoad<Unit>(error = library.error), refresh) }
 
-                items(matching.chunked(columns), key = { row -> row.joinToString { it.second.id } }) { row ->
+                items(rows, key = { row -> row.joinToString { it.second.id } }, contentType = { "recording-row" }) { row ->
                     val rowTag = if (scoped) "recordings-card" else "recordings-library"
                     val equalHeights = columns > 1
                     Row(Modifier.fillMaxWidth().padding(bottom = gap).testTag(if (equalHeights) "$rowTag-pair" else "$rowTag-single")
@@ -454,7 +472,11 @@ private val posterAvatars = listOf(Color(0xFF596B98), Color(0xFF79638C), Color(0
 @Composable
 internal fun RecordingModeCover(record: Recording, modifier: Modifier, player: Boolean = false, compact: Boolean = false, grid: Boolean = false) {
     val previews = LocalRecordingPreviews.current
-    val preview = record.files.firstOrNull { record.status in setOf("ready", "partial_ready") && it.type == "preview_jpg" && it.available }
+    val preview = remember(record.status, record.files) {
+        if (record.status == "ready" || record.status == "partial_ready") {
+            record.files.firstOrNull { it.type == "preview_jpg" && it.available }
+        } else null
+    }
     val image = remember(previews, record.conferenceId, record.id, preview) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(previews, record.conferenceId, record.id, preview) {
         image.value = if (previews != null && preview != null) previews.load(record, preview) else null
@@ -466,7 +488,7 @@ internal fun RecordingModeCover(record: Recording, modifier: Modifier, player: B
         else -> Color(0xFF242B42)
     }
     Box(modifier.clip(RoundedCornerShape(if (player) 0.dp else 10.dp)).background(background), contentAlignment = Alignment.Center) {
-        if (poster != null) Image(poster.asImageBitmap(), "Обложка записи", Modifier.fillMaxSize().testTag("recording-cover-${record.id}"),
+        if (poster != null) Image(remember(poster) { poster.asImageBitmap() }, "Обложка записи", Modifier.fillMaxSize().testTag("recording-cover-${record.id}"),
             contentScale = if (player) ContentScale.Fit else ContentScale.Crop)
         else RecordingPosterIllustration(record.mode, Modifier.fillMaxSize().testTag("recording-cover-placeholder-${record.id}"),
             compact = compact, grid = grid, player = player)
@@ -707,7 +729,7 @@ private fun RecordingInfo(record: Recording, state: RecordingsUiState, actions: 
     val colors = MaterialTheme.colorScheme
     val files = record.files.filter { record.status in setOf("ready", "partial_ready") && it.available && it.type != "preview_jpg" }
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        RecordingCard {
+        WorkspaceCard {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("О записи", Modifier.weight(1f).semantics { heading() }, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 IconButton(actions.refreshDetail, enabled = !state.detail.loading, modifier = Modifier.size(48.dp)) {
@@ -733,7 +755,7 @@ private fun RecordingInfo(record: Recording, state: RecordingsUiState, actions: 
                 }
             }
         }
-        RecordingCard {
+        WorkspaceCard {
             Text("Материалы", Modifier.semantics { heading() }, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             if (files.isEmpty()) Text("Доступных файлов пока нет.", fontSize = 12.sp, color = colors.onSurfaceVariant)
             files.forEach { file ->
@@ -765,7 +787,7 @@ private fun RecordingInfo(record: Recording, state: RecordingsUiState, actions: 
 @Composable
 private fun RecordingMaterials(state: RecordingsUiState, actions: RecordingsActions, summary: Boolean, choose: (Boolean) -> Unit) {
     if (!state.capabilities.transcription && !state.capabilities.aiSummary) return
-    RecordingCard {
+    WorkspaceCard {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (state.capabilities.transcription) FilterChip(!summary, { choose(false); if (state.transcript.data == null) actions.loadTranscript() }, label = { Text("Расшифровка") }, modifier = Modifier.testTag("recording-tab-transcript"))
             if (state.capabilities.aiSummary) FilterChip(summary, { choose(true); if (state.summary.data == null) actions.loadSummary() }, label = { Text("Итоги ИИ") }, modifier = Modifier.testTag("recording-tab-summary"))
@@ -778,7 +800,7 @@ private fun RecordingMaterials(state: RecordingsUiState, actions: RecordingsActi
                 else state.segments.data?.items.orEmpty().forEach { segment ->
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
                         TextButton({ actions.seek(segment.startMs) }, enabled = state.detail.data?.playable == true, modifier = Modifier.testTag("recording-seek-${segment.id}")) { Text(recordingDuration(segment.startMs / 1000), fontSize = 11.sp) }
-                        Column(Modifier.weight(1f)) { segment.speakerLabel?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary) }; SelectionContainer { Text(segment.text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("recording-segment-${segment.id}")) } }
+                        Column(Modifier.weight(1f)) { segment.speakerLabel?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary) }; SensitiveSelectionContainer { Text(segment.text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("recording-segment-${segment.id}")) } }
                     }
                 }
             }
@@ -789,7 +811,7 @@ private fun RecordingMaterials(state: RecordingsUiState, actions: RecordingsActi
             state.summary.data?.let { value -> val result = value.item
                 if (result?.status != "ready") Text(if (!value.enabled) "Итоги встреч отключены на сервере." else "Готовых итогов пока нет.")
                 else {
-                    SelectionContainer { Text(result.text, modifier = Modifier.testTag("recording-summary")) }
+                    SensitiveSelectionContainer { Text(result.text, modifier = Modifier.testTag("recording-summary")) }
                     if (result.keyPoints.isNotEmpty()) { Text("Главное", fontWeight = FontWeight.SemiBold); result.keyPoints.forEach { Text("• $it") } }
                     if (result.actionItems.isNotEmpty()) { Text("Задачи", fontWeight = FontWeight.SemiBold); result.actionItems.forEach { Text(listOfNotNull(it.text, it.assignee, it.dueDate).joinToString(" · ")) } }
                     if (result.topics.isNotEmpty()) Text(result.topics.joinToString(" · "))

@@ -184,7 +184,7 @@ class ScreenShareProjectionTest {
             else manager.createScreenCaptureIntent()
             launcher.launch(intent)
         }
-        approveFullScreenConsent(device, result)
+        approveFullScreenConsent(device) { result.isDone }
         val consent = result.get(15, TimeUnit.SECONDS)
         assertEquals("System consent must be explicitly accepted", Activity.RESULT_OK, consent.resultCode)
         val data = checkNotNull(consent.data)
@@ -206,40 +206,6 @@ class ScreenShareProjectionTest {
             assertTrue("Only enable the track after RTP framerate parameters have been checked",
                 field<Boolean>(engine, "screenSenderLimited"))
         }
-    }
-
-    private fun approveFullScreenConsent(device: UiDevice, result: CompletableFuture<ActivityResult>) {
-        val deadline = SystemClock.elapsedRealtime() + 20_000
-        var chooserOpened = false
-        var entireScreenSelected = false
-        while (SystemClock.elapsedRealtime() < deadline && !result.isDone) {
-            val full = listOf("Entire screen", "Full screen", "Весь экран", "Весь экран устройства")
-                .firstNotNullOfOrNull { device.findObject(By.text(it)) }
-            if (full != null && !entireScreenSelected) {
-                if (chooserOpened) full.click()
-                entireScreenSelected = true
-                waitMillis(250)
-                continue
-            }
-            if (!chooserOpened && !entireScreenSelected) {
-                val chooser = device.findObject(By.res("com.android.systemui", "screen_share_mode_spinner"))
-                    ?: device.findObject(By.textContains("Single app"))
-                    ?: device.findObject(By.textContains("single app"))
-                    ?: device.findObject(By.textContains("One app"))
-                    ?: device.findObject(By.textContains("Одно приложение"))
-                if (chooser != null) {
-                    chooser.click(); chooserOpened = true
-                    waitMillis(250)
-                    continue
-                }
-            }
-            val positive = listOf("Start sharing", "Start recording", "Start now", "Share screen", "Начать", "Начать сейчас")
-                .firstNotNullOfOrNull { device.findObject(By.text(it)) }
-                ?: device.findObject(By.res("android", "button1"))
-            if (positive != null && (entireScreenSelected || !chooserOpened)) positive.click()
-            waitMillis(150)
-        }
-        assertTrue("System full-screen consent dialog did not complete", result.isDone)
     }
 
     private fun rotate(activity: ActivityScenario<ComponentActivity>, orientation: Int) {
@@ -535,6 +501,14 @@ class ScreenShareProjectionTest {
         }
         fun state(engine: CallEngine): MutableStateFlow<CallState> = field(engine, "mutable")
         fun updateEngineDiagnostics(engine: CallEngine): CallDiagnostics {
+            // A fast rotation can finish before the next sender diagnostics window. A stats()
+            // call in that interval deliberately skips the screen callback we need to observe.
+            waitFor("Screen diagnostics window did not open", 5_000) {
+                actor(engine) {
+                    !field<Boolean>(engine, "statsPending") &&
+                        SystemClock.elapsedRealtime() >= field<Long>(engine, "nextDiagnosticsMs")
+                }
+            }
             val previous = actor(engine) { field<Any?>(engine, "screenStatsSample") }
             actor(engine) {
                 CallEngine::class.java.getDeclaredMethod("stats", java.lang.Long.TYPE)
@@ -550,4 +524,40 @@ class ScreenShareProjectionTest {
             throw AssertionError("Projection loopback must not call backend method ${method.name}")
         } as T
     }
+}
+
+internal fun approveFullScreenConsent(device: UiDevice, complete: () -> Boolean) {
+    val deadline = SystemClock.elapsedRealtime() + 20_000
+    var chooserOpened = false
+    var entireScreenSelected = false
+    while (SystemClock.elapsedRealtime() < deadline && !complete()) {
+        val full = listOf("Entire screen", "Share entire screen", "Full screen", "Весь экран", "Весь экран устройства")
+            .firstNotNullOfOrNull { device.findObject(By.text(it)) }
+        if (full != null && !entireScreenSelected) {
+            if (chooserOpened) full.click()
+            entireScreenSelected = true
+            SystemClock.sleep(250)
+            continue
+        }
+        if (!chooserOpened && !entireScreenSelected) {
+            val chooser = device.findObject(By.res("com.android.systemui", "screen_share_mode_spinner"))
+                ?: device.findObject(By.textContains("Single app"))
+                ?: device.findObject(By.textContains("single app"))
+                ?: device.findObject(By.textContains("One app"))
+                ?: device.findObject(By.textContains("one app"))
+                ?: device.findObject(By.textContains("Одно приложение"))
+            if (chooser != null) {
+                chooser.click(); chooserOpened = true
+                SystemClock.sleep(250)
+                continue
+            }
+        }
+        val positive = listOf("Start sharing", "Start recording", "Start now", "Share screen", "Начать", "Начать сейчас")
+            .firstNotNullOfOrNull { device.findObject(By.text(it)) }
+            ?: device.findObject(By.res("android", "button1"))
+        if (positive != null && (entireScreenSelected || !chooserOpened) &&
+            positive.text?.lowercase() !in setOf("next", "далее")) positive.click()
+        SystemClock.sleep(150)
+    }
+    assertTrue("System full-screen consent dialog did not complete", complete())
 }

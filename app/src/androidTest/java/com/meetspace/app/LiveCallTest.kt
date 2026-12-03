@@ -7,7 +7,13 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.Until
-import java.util.regex.Pattern
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import org.junit.Rule
+import org.json.JSONArray
+import org.json.JSONObject
 import android.os.Build
 import com.meetspace.core.media.CallPhase
 import java.io.File
@@ -22,6 +28,18 @@ import org.junit.After
 
 /** Real Android libwebrtc ↔ HTTPS/WSS backend ↔ Pion SFU ↔ four Pion peers, forced TURN. */
 class LiveCallTest {
+    @get:Rule val compose = createEmptyComposeRule()
+
+    private fun rotateAndReturn(device: UiDevice, active: () -> Boolean) {
+        val natural = context.resources.configuration.orientation
+        val rotated = if (natural == Configuration.ORIENTATION_LANDSCAPE)
+            Configuration.ORIENTATION_PORTRAIT else Configuration.ORIENTATION_LANDSCAPE
+        device.setOrientationLeft()
+        waitFor("rotated call") { context.resources.configuration.orientation == rotated && active() }
+        device.setOrientationNatural()
+        waitFor("natural orientation") { context.resources.configuration.orientation == natural && active() }
+    }
+
     @Before fun dismissSystemSurfaces() { UiDevice.getInstance(InstrumentationRegistry.getInstrumentation()).apply { pressBack(); pressHome(); setOrientationNatural() } }
     @After fun closeSystemSurfaces() { UiDevice.getInstance(InstrumentationRegistry.getInstrumentation()).apply { pressBack(); pressHome(); setOrientationNatural(); unfreezeRotation() } }
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
@@ -60,10 +78,19 @@ class LiveCallTest {
             if (backend.input.getProperty("expectRemoteScreen") == "true") assertTrue(engine.state.value.videos.any { it.screen })
             val device = UiDevice.getInstance(instrumentation)
             device.takeScreenshot(File(context.cacheDir, "stage06-live-call.png"))
-            device.setOrientationLeft()
-            waitFor("portrait call") { context.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT && engine.state.value.phase == CallPhase.CONNECTED }
-            device.setOrientationNatural()
-            waitFor("landscape call") { context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE && engine.state.value.phase == CallPhase.CONNECTED }
+            val preview = engine.state.value.localVideo
+            val offers = backend.eventCounts["media.answer"]?.get()
+            engine.camera(true)
+            engine.microphone(true)
+            engine.switchCamera()
+            val encoded = engine.state.value.diagnostics.sentBytes
+            val decoded = engine.state.value.diagnostics.decodedFrames
+            waitFor("echo after camera switch") {
+                engine.state.value.diagnostics.sentBytes > encoded && engine.state.value.diagnostics.decodedFrames > decoded
+            }
+            assertSame(preview, engine.state.value.localVideo)
+            assertEquals(offers, backend.eventCounts["media.answer"]?.get())
+            rotateAndReturn(device) { engine.state.value.phase == CallPhase.CONNECTED }
             scenario.recreate()
             waitFor("rotation retains media") { engine.state.value.phase == CallPhase.CONNECTED && engine.state.value.localVideo != null }
             engine.camera(false); engine.microphone(false)
@@ -95,35 +122,77 @@ class LiveCallTest {
             Thread.sleep(1500)
             engine.prepare(meeting); waitFor("screen prejoin") { engine.state.value.phase == CallPhase.PREJOIN }
             engine.connect(); waitFor("screen connected") { engine.state.value.phase == CallPhase.CONNECTED }
-            val meetingOptions = device.wait(Until.findObject(By.textContains(meeting.title)), 5_000)
-            assertNotNull("The meeting title must open meeting options", meetingOptions)
-            meetingOptions!!.click()
-            val shareControl = device.wait(Until.findObject(By.text("Демонстрация экрана")), 5_000)
-            assertNotNull("Screen capture must remain an explicit action in meeting options", shareControl)
-            shareControl!!.click()
-            Thread.sleep(1000)
-            device.dumpWindowHierarchy(File(context.cacheDir, "stage06-consent.xml"))
-            val spinner = device.findObject(By.res("com.android.systemui:id/screen_share_mode_options"))
-            spinner?.click()
-            device.wait(Until.findObject(By.text(Pattern.compile("Entire screen|Весь экран|Share entire screen|Share your entire screen", Pattern.CASE_INSENSITIVE))), 2000)?.click()
-            val start = device.wait(Until.findObject(By.text(Pattern.compile("Start now|Share screen|Start|Начать|Начать сейчас|Поделиться экраном", Pattern.CASE_INSENSITIVE))), 5000)
-            if (start != null) start.click()
-            else device.findObject(By.res("android:id/button1"))?.click()
-            waitFor("projection active", 60_000) { engine.state.value.sharing && engine.state.value.localScreen != null }
-            waitFor("screen RTP", 30_000) { engine.state.value.diagnostics.sentBytes > 1000 }
-            device.takeScreenshot(File(context.cacheDir, "stage06-live-screen.png"))
+            val samples = JSONArray()
+            fun startSharing() {
+                compose.onNodeWithTag("call-meeting-options").performClick()
+                compose.onNodeWithTag("call-screen-share-action").performScrollTo().performClick()
+                approveFullScreenConsent(device) { engine.state.value.sharing }
+                waitFor("projection active") { engine.state.value.sharing && engine.state.value.localScreen != null }
+            }
+            fun sample(label: String) {
+                // Capture on a moving surface even when no remote video is being published.
+                val pulse = object : android.view.View(context) {
+                    override fun onDraw(canvas: android.graphics.Canvas) {
+                        canvas.drawColor(if (android.os.SystemClock.uptimeMillis() % 100 < 50)
+                            android.graphics.Color.BLUE else android.graphics.Color.WHITE)
+                        postInvalidateOnAnimation()
+                    }
+                }
+                scenario.onActivity { it.addContentView(pulse, android.view.ViewGroup.LayoutParams(100, 100)) }
+                try {
+                    val first = engine.state.value.diagnostics.screenFramesEncoded
+                    waitFor("screen RTP $label", 30_000) {
+                        val stats = engine.state.value.diagnostics
+                        stats.screenFramesEncoded > first && stats.screenEncodedFps != null
+                    }
+                    val before = engine.state.value.diagnostics.screenFramesEncoded
+                    waitFor("next same-stream sample $label", 20_000) {
+                        val stats = engine.state.value.diagnostics
+                        stats.screenFramesEncoded > before && stats.screenEncodedFps != null
+                    }
+                    val end = engine.state.value.diagnostics
+                    val fps = checkNotNull(end.screenEncodedFps)
+                    samples.put(JSONObject().put("step", label).put("from", before).put("to", end.screenFramesEncoded).put("fps", fps))
+                    File(context.cacheDir, "stage06-screen-fps.json").writeText(samples.toString())
+                    assertTrue("Screen FPS $label = $fps", fps > 0 && fps <= 16.0)
+                } finally {
+                    instrumentation.runOnMainSync { (pulse.parent as? android.view.ViewGroup)?.removeView(pulse) }
+                }
+            }
+            startSharing()
+            sample("initial")
             scenario.recreate()
             waitFor("screen survives recreation") { engine.state.value.sharing && engine.state.value.phase == CallPhase.CONNECTED }
-            device.setOrientationLeft()
-            waitFor("portrait projection") { context.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT && engine.state.value.sharing }
-            device.setOrientationNatural()
-            waitFor("landscape projection") { context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE && engine.state.value.sharing }
+            rotateAndReturn(device) { engine.state.value.sharing }
+            sample("afterRotation")
+            backend.lastSocket!!.cancel()
+            waitFor("projection stopped during reconnect") {
+                engine.state.value.phase == CallPhase.RECONNECTING && !engine.state.value.sharing && engine.state.value.localScreen == null
+            }
+            waitFor("reconnected without projection") { engine.state.value.phase == CallPhase.CONNECTED && !engine.state.value.sharing }
+            startSharing()
+            sample("freshConsentAfterReconnect")
             device.pressHome(); Thread.sleep(1500)
             assertTrue(engine.state.value.sharing)
             assertFalse(engine.state.value.microphone); assertFalse(engine.state.value.camera)
-            device.openNotification(); Thread.sleep(500)
-            device.dumpWindowHierarchy(File(context.cacheDir, "stage06-notification.xml"))
-            val stop = device.wait(Until.findObject(By.desc("Остановить")), 5000)
+            device.openNotification()
+            // Android may collapse a low-priority service below other notifications.
+            val row = By.res("com.android.systemui", "expandableNotificationRow")
+                .hasDescendant(By.text("MeetSpace • экран виден участникам"))
+            val notification = device.wait(Until.findObject(row), 10_000)
+            assertNotNull("Screen sharing notification", notification)
+            fun stopAction() = device.findObject(row)?.let { item ->
+                item.findObject(By.text("Остановить")) ?: item.findObject(By.desc("Остановить"))
+            }
+            if (stopAction() == null) {
+                notification!!.findObject(By.res("android", "expand_button"))?.click()
+            }
+            var stop = stopAction()
+            val deadline = android.os.SystemClock.elapsedRealtime() + 5_000
+            while (stop == null && android.os.SystemClock.elapsedRealtime() < deadline) {
+                Thread.sleep(100)
+                stop = stopAction()
+            }
             assertNotNull("Foreground notification stop action", stop)
             stop!!.click()
             waitFor("notification stops projection") { !engine.state.value.sharing && engine.state.value.localScreen == null }
@@ -139,7 +208,7 @@ class LiveCallTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             Thread.sleep(1500)
             engine.prepare(meeting); waitFor("permission prejoin") { engine.state.value.phase == CallPhase.PREJOIN }
-            device.wait(Until.findObject(By.desc("Без видео")), 10_000)!!.click()
+            compose.onNodeWithTag("call-camera").performClick()
             val deny = device.wait(Until.findObject(By.res("com.android.permissioncontroller:id/permission_deny_button")), 5000)
             assertNotNull("Revoke camera permission before this opt-in test", deny)
             deny!!.click()
@@ -158,13 +227,23 @@ class LiveCallTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             Thread.sleep(1500); engine.prepare(meeting)
             waitFor("network prejoin") { engine.state.value.phase == CallPhase.PREJOIN }
-            engine.connect(); waitFor("before network loss") { engine.state.value.phase == CallPhase.CONNECTED }
+            val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+            automation.grantRuntimePermission(context.packageName, Manifest.permission.CAMERA)
+            automation.grantRuntimePermission(context.packageName, Manifest.permission.RECORD_AUDIO)
+            engine.camera(true)
+            engine.microphone(true)
+            waitFor("devices before network loss") { engine.state.value.localVideo != null && engine.state.value.microphone }
+            engine.connect()
+            waitFor("before network loss") {
+                engine.state.value.phase == CallPhase.CONNECTED && engine.state.value.diagnostics.sentBytes > 0
+            }
             try {
                 device.executeShellCommand("svc data disable"); device.executeShellCommand("svc wifi disable")
                 waitFor("network loss observed", 40_000) { engine.state.value.phase == CallPhase.RECONNECTING }
             } finally { device.executeShellCommand("svc wifi enable"); device.executeShellCommand("svc data enable") }
             waitFor("network restored", 60_000) { engine.state.value.phase == CallPhase.CONNECTED && engine.state.value.diagnostics.relay }
             assertFalse(engine.state.value.microphone); assertFalse(engine.state.value.camera)
+            assertNull(engine.state.value.localVideo)
             engine.leave(); waitFor("network cleanup") { engine.state.value.phase == CallPhase.IDLE }
         }
     }

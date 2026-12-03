@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -164,16 +165,16 @@ class MeetingsUiTest {
         compose.onNodeWithTag("meeting-scope-picker").performScrollTo().performClick()
         compose.onNodeWithTag("meeting-scope-owned").performClick()
         compose.runOnIdle { assertEquals(MeetingsView.UPCOMING to MeetingsScope.OWNED, filter) }
-        compose.onNodeWithTag("meeting-row-${meeting.id}").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithTag("meeting-more").performScrollTo().performClick()
+        revealMeetingItem("meeting-row-${meeting.id}").assertIsDisplayed()
+        revealMeetingItem("meeting-more").performClick()
         compose.runOnIdle { assertEquals(1, more) }
     }
 
     @Test fun failedListPreservesRowsAndDoesNotMisrepresentFailureAsEmptyData() {
         val state = ready.copy(list = MeetingsLoad(MeetingPage(listOf(meeting), null), error = "Сервер недоступен."))
         compose.setContent { Screen(WorkspaceTab.CALLS, state) }
-        compose.onNodeWithTag("meeting-load-error").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithTag("meeting-row-${meeting.id}").performScrollTo().assertIsDisplayed()
+        revealMeetingItem("meeting-load-error").assertIsDisplayed()
+        revealMeetingItem("meeting-row-${meeting.id}").assertIsDisplayed()
         compose.onNodeWithText("В этом разделе пока нет встреч").assertDoesNotExist()
     }
 
@@ -285,6 +286,39 @@ class MeetingsUiTest {
         compose.runOnIdle { assertEquals(date.plusWeeks(1), chosenDay) }
     }
 
+    @Test fun calendarReindexesLoadedMeetingsWhenTimeZoneCrossesMidnight() {
+        val date = LocalDate.of(2026, 10, 12)
+        val late = meeting.copy(id = "near-midnight", title = "Ночная встреча", status = "scheduled",
+            scheduledAt = Instant.parse("2026-10-12T23:30:00Z"))
+        val duplicate = late.copy(title = "Дублирующая проекция")
+        val feeds = MeetingsView.entries.associateWith { view ->
+            MeetingsLoad(MeetingPage(when (view) {
+                MeetingsView.UPCOMING -> listOf(late)
+                MeetingsView.ACTIVE -> listOf(duplicate)
+                MeetingsView.PAST -> emptyList()
+            }, null))
+        }
+        var state by mutableStateOf(ready.copy(calendarFeeds = feeds, calendarDay = date, zone = ZoneId.of("UTC")))
+        val opened = mutableListOf<String>()
+        val actions = MeetingsActions(
+            open = { opened += it },
+            day = { state = state.copy(calendarDay = it) },
+        )
+        compose.setContent { Screen(WorkspaceTab.CALENDAR, state, actions, width = 390) }
+
+        val row = compose.onNodeWithTag("meeting-row-${late.id}")
+        row.performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(duplicate.title).assertDoesNotExist()
+        compose.runOnIdle { state = state.copy(zone = ZoneId.of("Europe/Moscow")) }
+        row.assertDoesNotExist()
+        val nextDay = date.plusDays(1)
+        // The prior scroll to the meeting can leave the week strip above the viewport.
+        compose.onNodeWithTag("calendar-day-$nextDay").performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
+        compose.runOnIdle { assertEquals(nextDay, state.calendarDay) }
+        row.performScrollTo().assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(listOf(late.id), opened) }
+    }
+
     @Test fun calendarMenuKeepsFiltersAndRefreshAccessibleWithLargeText() {
         var scope: MeetingsScope? = null
         var refreshed = 0
@@ -392,7 +426,7 @@ class MeetingsUiTest {
             invitations = MeetingRoomActions(searchUsers = { searches += it }, invite = { _, emails -> invited = emails }),
         )
         compose.setContent { MeetSpaceTheme(ThemeMode.LIGHT) { MeetingsWorkspace(WorkspaceTab.CALLS, state, account, actions, {}) } }
-        compose.onNodeWithTag("meeting-options-${item.id}").performScrollTo().performClick()
+        revealMeetingItem("meeting-options-${item.id}").performClick()
         compose.onNodeWithTag("meeting-detail-back").assertIsDisplayed()
         compose.onNodeWithTag("meeting-detail-refresh").assertDoesNotExist()
         compose.onNodeWithText("Скопировать приглашение").assertDoesNotExist()
@@ -541,12 +575,12 @@ class MeetingsUiTest {
             }
         }
         compose.onNodeWithTag("calls-search").performScrollTo().performTextInput("Разработка")
-        compose.onNodeWithTag("meeting-row-other").performScrollTo().assertIsDisplayed()
+        revealMeetingItem("meeting-row-other").assertIsDisplayed()
         compose.onNodeWithTag("meeting-row-${meeting.id}").assertDoesNotExist()
-        compose.onNodeWithTag("meeting-more").performScrollTo().performClick()
+        revealMeetingItem("meeting-more").performClick()
         compose.runOnIdle { assertEquals(1, more) }
-        compose.onNodeWithTag("calls-search").performScrollTo().performTextClearance()
-        compose.onNodeWithTag("meeting-row-${meeting.id}").performScrollTo().assertIsDisplayed()
+        revealMeetingItem("calls-search").performTextClearance()
+        revealMeetingItem("meeting-row-${meeting.id}").assertIsDisplayed()
     }
 
     @Test fun primaryCreationAndSchedulingShareUncertainResultGuard() {
@@ -564,7 +598,7 @@ class MeetingsUiTest {
     @Test fun callsDateRowsDoNotInventDurationOrParticipants() {
         val state = ready.copy(listView = MeetingsView.PAST, list = MeetingsLoad(MeetingPage(listOf(meeting.copy(status = "finished")), null)))
         compose.setContent { Screen(WorkspaceTab.CALLS, state) }
-        compose.onNodeWithTag("meeting-row-${meeting.id}").performScrollTo().assertIsDisplayed()
+        revealMeetingItem("meeting-row-${meeting.id}").assertIsDisplayed()
         compose.onNodeWithText("Завершена").assertExists()
         compose.onAllNodes(hasText("мин", substring = true)).assertCountEquals(0)
         compose.onAllNodes(hasText("Участников:", substring = true)).assertCountEquals(0)
@@ -575,10 +609,10 @@ class MeetingsUiTest {
         compose.setContent { Screen(WorkspaceTab.CALLS, ready.copy(list = MeetingsLoad(MeetingPage(listOf(meeting), null))), MeetingsActions(open = { opened = it })) }
         compose.onNodeWithTag("calls").assertIsDisplayed()
         compose.onNodeWithTag("meeting-view-upcoming").performScrollTo().assertIsSelected()
-        compose.onNodeWithTag("calls-loaded-count").assertExists()
+        revealMeetingItem("calls-loaded-count").assertIsDisplayed()
         compose.onNodeWithContentDescription("Обновить встречи").assertDoesNotExist()
         compose.onNodeWithText("Открыть", substring = false).assertDoesNotExist()
-        compose.onNodeWithTag("meeting-title-${meeting.id}").performScrollTo().performClick()
+        revealMeetingItem("meeting-title-${meeting.id}").performClick()
         compose.runOnIdle { assertEquals(meeting.id, opened) }
         compose.onNodeWithTag("calls").assertIsDisplayed()
     }
@@ -590,12 +624,12 @@ class MeetingsUiTest {
         val opened = mutableListOf<String>()
         compose.setContent { Screen(WorkspaceTab.CALLS, state, MeetingsActions(open = { opened += it }, call = { joined += it })) }
 
-        compose.onNodeWithTag("meeting-title-${active.id}").performScrollTo().performClick()
+        revealMeetingItem("meeting-title-${active.id}").performClick()
         compose.runOnIdle {
             assertEquals(listOf(active), joined)
             assertTrue(opened.isEmpty())
         }
-        compose.onNodeWithTag("meeting-options-${active.id}").performScrollTo().performClick()
+        revealMeetingItem("meeting-options-${active.id}").performClick()
         compose.runOnIdle {
             assertEquals(listOf(active), joined)
             assertEquals(listOf(active.id), opened)
@@ -617,8 +651,7 @@ class MeetingsUiTest {
         }
         for (scale in listOf(1.5f, 2f)) {
             compose.runOnIdle { fontScale = scale; opened = null }
-            val titleNode = compose.onNodeWithTag("meeting-title-${meeting.id}", useUnmergedTree = true)
-            titleNode.performScrollTo()
+            val titleNode = revealMeetingItem("meeting-title-${meeting.id}", useUnmergedTree = true)
             assertReadableTextAtActualBounds(titleNode, title)
             val titleBounds = titleNode.getUnclippedBoundsInRoot()
             val options = compose.onNodeWithTag("meeting-options-${meeting.id}")
@@ -632,6 +665,42 @@ class MeetingsUiTest {
             options.performScrollTo().performClick()
             compose.runOnIdle { assertEquals(meeting.id, opened) }
         }
+    }
+
+    @Test fun longCatalogueComposesOnlyVisibleRowsWhileKeepingPaginationAndSearch() {
+        val meetings = List(520) { index ->
+            meeting.copy(id = "large-$index", title = "Встреча №$index", scheduledAt = at.plusSeconds(index * 60L))
+        }
+        var state by mutableStateOf(ready.copy(list = MeetingsLoad(MeetingPage(meetings, "next"))))
+        val opened = mutableListOf<String>()
+        var pages = 0
+        val actions = MeetingsActions(
+            open = { opened += it },
+            moreList = {
+                pages++
+                state = state.copy(list = MeetingsLoad(MeetingPage(meetings + meeting.copy(id = "appended", title = "Итоги года"), null)))
+            },
+        )
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(390.dp, 844.dp))) {
+                Screen(WorkspaceTab.CALLS, state, actions, width = 390)
+            }
+        }
+        val rowMatcher = SemanticsMatcher("synthetic catalogue row") {
+            it.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("meeting-row-large-") == true
+        }
+        val initialRows = compose.onAllNodes(rowMatcher).fetchSemanticsNodes().size
+        android.util.Log.i("MeetSpaceAudit04", "catalogue_total=${meetings.size} composed_rows=$initialRows")
+        assertTrue("The whole list was composed ($initialRows of ${meetings.size})", initialRows in 1..16)
+        revealMeetingItem("meeting-title-large-417").performClick()
+        compose.runOnIdle { assertEquals(listOf("large-417"), opened) }
+        revealMeetingItem("meeting-more").performClick()
+        compose.runOnIdle { assertEquals(1, pages) }
+        revealMeetingItem("meeting-row-appended").assertIsDisplayed()
+        revealMeetingItem("calls-search").performTextInput("  итоги ГОДА ")
+        revealMeetingItem("meeting-title-appended").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(listOf("large-417", "appended"), opened) }
+        assertEquals(0, compose.onAllNodes(rowMatcher).fetchSemanticsNodes().size)
     }
 
     /** Opt-in images contain only deterministic fixtures and never access a server. */
@@ -664,7 +733,7 @@ class MeetingsUiTest {
             for (mode in listOf(ThemeMode.LIGHT, ThemeMode.DARK)) {
                 compose.runOnIdle { size = viewport; theme = mode }
                 for ((part, tag) in listOf("top" to "meeting-create", "list" to "meeting-row-layout-active", "materials" to "meeting-row-layout-closed")) {
-                    compose.onNodeWithTag(tag).performScrollTo()
+                    revealMeetingItem(tag)
                     compose.waitForIdle()
                     val bitmap = compose.onNodeWithTag("calls").captureToImage().asAndroidBitmap()
                     val file = File(directory, "${viewport.width.value.toInt()}x${viewport.height.value.toInt()}-${mode.name.lowercase()}-$part.png")
@@ -761,6 +830,22 @@ class MeetingsUiTest {
         val target = directory ?: instrumentation.targetContext.cacheDir
         assertTrue(target.isDirectory || target.mkdirs())
         assertTrue(device.takeScreenshot(File(target, name)))
+    }
+
+    private fun revealMeetingItem(tag: String, useUnmergedTree: Boolean = false): SemanticsNodeInteraction {
+        val key = when {
+            tag.startsWith("meeting-row-") -> "meeting:${tag.removePrefix("meeting-row-")}"
+            tag.startsWith("meeting-title-") -> "meeting:${tag.removePrefix("meeting-title-")}"
+            tag.startsWith("meeting-options-") -> "meeting:${tag.removePrefix("meeting-options-")}"
+            tag == "meeting-more" -> "list-more"
+            tag == "meeting-load-error" -> "list-status"
+            tag == "calls-loaded-count" -> "list-caption"
+            else -> "list-controls"
+        }
+        if (compose.onAllNodesWithTag(tag, useUnmergedTree).fetchSemanticsNodes().isEmpty()) {
+            compose.onNodeWithTag("meeting-catalogue", useUnmergedTree).performScrollToKey(key)
+        }
+        return compose.onNodeWithTag(tag, useUnmergedTree).performScrollTo()
     }
 
     private fun replace(tag: String, value: String) {

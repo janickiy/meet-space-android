@@ -2,8 +2,6 @@ package com.meetspace.app
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
-import android.media.ExifInterface
 import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -20,16 +18,11 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import com.meetspace.core.model.AppFailure
 import com.meetspace.core.model.ChatAttachment
 import com.meetspace.core.model.FailureKind
-import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 
 internal val LocalChatMedia = staticCompositionLocalOf<ChatMediaLoader?> { null }
 
@@ -67,23 +60,27 @@ internal class ChatMediaLoader(
     private val lock = Any()
     private var closed = false
     private var activeVideo: ChatMediaPreview.Video? = null
-    private val permits = Semaphore(2)
+    private val requests = ThumbnailRequests<ChatAttachment>()
     private val thumbnails = object : LruCache<ChatAttachment, Bitmap>(8 * 1024 * 1024) {
         override fun sizeOf(key: ChatAttachment, value: Bitmap) = value.allocationByteCount
     }
 
-    suspend fun thumbnail(file: ChatAttachment): Bitmap? = withContext(Dispatchers.IO) {
-        permits.withPermit {
+    suspend fun thumbnail(file: ChatAttachment): Bitmap? =
+        requests.load(file, cached = {
+            synchronized(lock) {
+                checkScope()
+                thumbnails.get(file)
+            }
+        }) fetch@{
             var unpublished: Bitmap? = null
             try {
                 ensureCurrent()
-                synchronized(lock) { thumbnails.get(file) }?.let { return@withPermit it }
                 val bytes = downloadMedia(file)
                 try {
                     unpublished = if (file.isVideo) videoThumbnail(bytes) else decodePhoto(bytes, THUMBNAIL_EDGE)
                 } finally { bytes.fill(0) }
                 ensureCurrent()
-                val bitmap = unpublished ?: return@withPermit null
+                val bitmap = unpublished ?: return@fetch null
                 synchronized(lock) {
                     checkScope()
                     thumbnails.put(file, bitmap)
@@ -94,38 +91,35 @@ internal class ChatMediaLoader(
             catch (_: Exception) { null }
             finally { unpublished?.recycle() }
         }
-    }
 
     suspend fun open(file: ChatAttachment): ChatMediaPreview {
         var unpublished: ChatMediaPreview? = null
         try {
-            val result = withContext(Dispatchers.IO) {
-                permits.withPermit {
-                    ensureCurrent()
-                    val bytes = downloadMedia(file)
-                    var videoOwnsBytes = false
-                    try {
-                        if (file.isVideo) {
-                            val video = ChatMediaPreview.Video(bytes, file.mimeType, ::forgetVideo)
-                            unpublished = video
-                            videoOwnsBytes = true
-                            val displaced = synchronized(lock) {
-                                checkScope()
-                                activeVideo.also { activeVideo = video }
-                            }
-                            displaced?.close()
-                            ensureCurrent()
-                            video
-                        } else {
-                            val bitmap = decodePhoto(bytes, PHOTO_EDGE)
-                                ?: throw AppFailure(FailureKind.UNAVAILABLE, "Не удалось открыть изображение.")
-                            val photo = ChatMediaPreview.Photo(bitmap)
-                            unpublished = photo
-                            ensureCurrent()
-                            photo
+            val result = requests.withWorker {
+                ensureCurrent()
+                val bytes = downloadMedia(file)
+                var videoOwnsBytes = false
+                try {
+                    if (file.isVideo) {
+                        val video = ChatMediaPreview.Video(bytes, file.mimeType, ::forgetVideo)
+                        unpublished = video
+                        videoOwnsBytes = true
+                        val displaced = synchronized(lock) {
+                            checkScope()
+                            activeVideo.also { activeVideo = video }
                         }
-                    } finally { if (!videoOwnsBytes) bytes.fill(0) }
-                }
+                        displaced?.close()
+                        ensureCurrent()
+                        video
+                    } else {
+                        val bitmap = decodePhoto(bytes, PHOTO_EDGE)
+                            ?: throw AppFailure(FailureKind.UNAVAILABLE, "Не удалось открыть изображение.")
+                        val photo = ChatMediaPreview.Photo(bitmap)
+                        unpublished = photo
+                        ensureCurrent()
+                        photo
+                    }
+                } finally { if (!videoOwnsBytes) bytes.fill(0) }
             }
             unpublished = null
             return result
@@ -187,23 +181,7 @@ private fun decodePhoto(bytes: ByteArray, edge: Int): Bitmap? {
         inSampleSize = sample
         inPreferredConfig = Bitmap.Config.ARGB_8888
     }) ?: return null
-    val orientation = try {
-        ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-    } catch (_: IOException) { ExifInterface.ORIENTATION_NORMAL }
-    val matrix = Matrix().apply {
-        when (orientation) {
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> setScale(1f, -1f)
-            ExifInterface.ORIENTATION_TRANSPOSE -> { setRotate(90f); postScale(-1f, 1f) }
-            ExifInterface.ORIENTATION_ROTATE_90 -> setRotate(90f)
-            ExifInterface.ORIENTATION_TRANSVERSE -> { setRotate(-90f); postScale(-1f, 1f) }
-            ExifInterface.ORIENTATION_ROTATE_270 -> setRotate(-90f)
-        }
-    }
-    if (matrix.isIdentity) return bitmap
-    return try { Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true) }
-    finally { bitmap.recycle() }
+    return bitmap.orientFromExif(bytes)
 }
 
 private fun videoThumbnail(bytes: ByteArray): Bitmap? {

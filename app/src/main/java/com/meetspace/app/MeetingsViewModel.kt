@@ -42,6 +42,8 @@ class MeetingsViewModel(
     val state = mutableState.asStateFlow()
     private val jobs = mutableMapOf<String, Job>()
     private val tickets = mutableMapOf<String, Long>()
+    private val listCursors = PageCursorHistory()
+    private val calendarCursors = MeetingsView.entries.associateWith { PageCursorHistory() }
     private var generation = 0L
     private var accountScope: String? = scope()
     private var creationReconciled = false
@@ -79,6 +81,8 @@ class MeetingsViewModel(
         jobs.values.toList().forEach(Job::cancel)
         jobs.clear()
         tickets.clear()
+        listCursors.clear()
+        calendarCursors.values.forEach { it.clear() }
         creationReconciled = false
         mutableState.value = freshState(state.value.zone)
     }
@@ -145,7 +149,9 @@ class MeetingsViewModel(
                 // Timeline uses inclusive bounds and PostgreSQL timestamps have microsecond precision.
                 to = current.listTo?.plusDays(1)?.atStartOfDay(current.zone)?.toInstant()?.minusNanos(1_000), cursor = cursor))
             checkCurrent()
-            mutableState.update { it.copy(list = MeetingsLoad(mergePage(previous.data, page, cursor, append))) }
+            listCursors.accept(cursor, page.nextCursor)
+            val merged = mergePage(previous.data, page, append)
+            mutableState.update { it.copy(list = MeetingsLoad(merged)) }
             if (current.listView == MeetingsView.UPCOMING && current.listScope != MeetingsScope.PARTICIPATING &&
                 current.listFrom == null && current.listTo == null && state.value.creationUncertain) creationReconciled = true
         }
@@ -197,7 +203,8 @@ class MeetingsViewModel(
         request("calendar-$view", failure = { calendarFeed(view, previous.copy(loading = false, error = it.message)) }) {
             val page = repository.timeline(MeetingsQuery(view, current.calendarScope, from, to, cursor, limit = 100))
             checkCurrent()
-            calendarFeed(view, MeetingsLoad(mergePage(previous.data, page, cursor, append)))
+            calendarCursors.getValue(view).accept(cursor, page.nextCursor)
+            calendarFeed(view, MeetingsLoad(mergePage(previous.data, page, append)))
         }
     }
 
@@ -206,9 +213,13 @@ class MeetingsViewModel(
     }
 
     fun open(id: String) {
+        selectDetail(id)
+        refreshDetail()
+    }
+
+    private fun selectDetail(id: String) {
         closeDetail()
         mutableState.update { it.copy(detailId = id) }
-        refreshDetail()
     }
 
     fun closeDetail() {
@@ -380,7 +391,7 @@ class MeetingsViewModel(
         mutate(creating = true) {
             val meeting = repository.createMeeting(input)
             checkCurrent()
-            open(meeting.id)
+            selectDetail(meeting.id)
             "Встреча создана."
         }
     }
@@ -389,14 +400,12 @@ class MeetingsViewModel(
         val at = input.scheduledAt ?: throw AppFailure(FailureKind.VALIDATION, "Укажите дату и время встречи.")
         repository.scheduleMeeting(id, at, input.plannedDurationMin)
         checkCurrent()
-        if (state.value.detailId == id) refreshDetail()
         "Расписание обновлено."
     }
 
     fun transition(id: String, transition: MeetingTransition) = mutate {
         repository.transitionMeeting(id, transition)
         checkCurrent()
-        if (state.value.detailId == id) refreshDetail()
         when (transition) {
             MeetingTransition.START -> "Встреча начата на сервере."
             MeetingTransition.FINISH -> "Встреча завершена."
@@ -407,21 +416,20 @@ class MeetingsViewModel(
     fun join(rawCodeOrUrl: String) = mutate {
         val participant = repository.joinInvite(rawCodeOrUrl)
         checkCurrent()
-        open(participant.conferenceId)
+        selectDetail(participant.conferenceId)
         admissionNotice(participant)
     }
 
     fun joinMeeting(id: String) = mutate {
         val participant = repository.joinMeeting(id)
         checkCurrent()
-        open(participant.conferenceId)
+        selectDetail(participant.conferenceId)
         admissionNotice(participant)
     }
 
     fun leave(id: String) = mutate {
         repository.leaveMeeting(id)
         checkCurrent()
-        if (state.value.detailId == id) refreshDetail()
         "Вы вышли из встречи."
     }
 
@@ -438,7 +446,7 @@ class MeetingsViewModel(
     }
 
     fun updateAvatar(mimeType: String, bytes: ByteArray) {
-        if (scope() == null || state.value.actionBusy) { bytes.fill(0); return }
+        if (!hasCurrentAccount() || state.value.actionBusy) { bytes.fill(0); return }
         mutate(profile = true, avatar = true) {
             try {
                 foundation.putUserAvatar(mimeType, bytes)
@@ -467,7 +475,7 @@ class MeetingsViewModel(
     fun clearMessage() { mutableState.update { it.copy(error = null, notice = null) } }
 
     private fun mutate(creating: Boolean = false, profile: Boolean = false, avatar: Boolean = false, operation: suspend () -> String) {
-        if (scope() == null || state.value.actionBusy) return
+        if (!hasCurrentAccount() || state.value.actionBusy) return
         mutableState.update { it.copy(actionBusy = true, profileBusy = profile, error = null, notice = null) }
         request("action", failure = { failure ->
             val uncertain = failure.kind in setOf(FailureKind.NETWORK, FailureKind.TIMEOUT, FailureKind.INVALID_RESPONSE, FailureKind.UNAVAILABLE, FailureKind.TLS)
@@ -502,8 +510,7 @@ class MeetingsViewModel(
         else -> "Сервер вернул состояние участия: ${participant.admissionState ?: participant.status}."
     }
 
-    private fun mergePage(previous: MeetingPage?, page: MeetingPage, cursor: String?, append: Boolean): MeetingPage {
-        if (cursor != null && page.nextCursor == cursor) throw AppFailure(FailureKind.INVALID_RESPONSE, "Сервер повторил курсор страницы. Обновите список.")
+    private fun mergePage(previous: MeetingPage?, page: MeetingPage, append: Boolean): MeetingPage {
         // A more recent projection wins for an ID that moved while the page was loading.
         val items = ((previous?.items.orEmpty().takeIf { append } ?: emptyList()) + page.items)
             .associateBy { it.id }.values.sortedWith(compareByDescending<Meeting> { it.timelineAt }.thenByDescending { it.id })
@@ -517,19 +524,22 @@ class MeetingsViewModel(
         return "${profile.id}|${profile.origin}|${user.id}"
     }
 
+    private fun hasCurrentAccount() = accountScope != null && accountScope == scope()
+
     private fun cancel(key: String) {
         tickets[key] = (tickets[key] ?: 0) + 1
         jobs.remove(key)?.cancel()
     }
 
     private fun request(key: String, failure: (AppFailure) -> Unit, operation: suspend () -> Unit) {
-        if (scope() == null) return
+        val requestScope = accountScope ?: return
+        if (requestScope != scope()) return
         cancel(key)
         val ticket = tickets.getValue(key)
         val epoch = generation
-        val requestScope = scope()
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
+                if (requestScope != scope()) return@launch
                 operation()
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -539,7 +549,7 @@ class MeetingsViewModel(
                     failure(error as? AppFailure ?: AppFailure(FailureKind.UNAVAILABLE, "Не удалось выполнить действие. Попробуйте ещё раз."))
                 }
             } finally {
-                if (tickets[key] == ticket) jobs.remove(key)
+                if (epoch == generation && tickets[key] == ticket) jobs.remove(key)
             }
         }
         jobs[key] = job

@@ -13,6 +13,7 @@ import com.meetspace.core.model.Meeting
 import java.lang.reflect.Proxy
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
@@ -23,12 +24,66 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
+import org.webrtc.CameraVideoCapturer
 import org.webrtc.CapturerObserver
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
 
 /** Cancellable control-plane gates; no backend, device capture or user projection consent. */
 class CallLifecyclePriorityTest {
+    @Test fun reconnectRejectsQueuedProjectionAndReleasesItsForegroundOwner(): Unit = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val stopped = AtomicInteger()
+        val engine = CallEngine(InstrumentationRegistry.getInstrumentation().targetContext,
+            unavailable(CallRepository::class.java), unavailable(MeetingsRepository::class.java)) { stopped.incrementAndGet() }
+        try {
+            actor(engine) {
+                state(engine).value = CallState(phase = CallPhase.CONNECTED, conferenceId = meeting.id)
+                setField(engine, "wanted", true)
+            }
+            enqueue(engine) { started.complete(Unit); release.await() }
+            withTimeout(5_000) { started.await() }
+            engine.reconnectMeeting()
+            // The foreground service has started before the actor sees the reconnect.
+            engine.startScreen(android.content.Intent(), meeting.id)
+            release.complete(Unit)
+            actor(engine) {
+                assertEquals(CallPhase.RECONNECTING, engine.state.value.phase)
+                assertEquals("Rejected start must release foreground ownership", 1, stopped.get())
+                assertNull(field<Any?>(engine, "screenCapture"))
+            }
+        } finally { release.complete(Unit); finish(engine) }
+    }
+
+    @Test fun failedCameraDisposalDoesNotRetryOrSkipOtherOwnersOnLeave() {
+        val disposals = AtomicInteger()
+        val projections = AtomicInteger()
+        val engine = CallEngine(InstrumentationRegistry.getInstrumentation().targetContext,
+            unavailable(CallRepository::class.java), unavailable(MeetingsRepository::class.java)) { projections.incrementAndGet() }
+        val camera = object : VideoCapturer by OwnedCapture() {
+            override fun dispose() {
+                if (disposals.incrementAndGet() == 1) throw IllegalStateException("Camera already released")
+            }
+        }
+        try {
+            actor(engine) {
+                state(engine).value = CallState(phase = CallPhase.CONNECTED, conferenceId = meeting.id, camera = true, sharing = true)
+                setField(engine, "cameraCapture", camera)
+                setField(engine, "screenSessionActive", true)
+            }
+            engine.leave(updateMembership = false)
+            actor(engine) {
+                assertEquals("A native handle cannot be disposed twice", 1, disposals.get())
+                assertEquals(1, projections.get())
+                assertNull(field<Any?>(engine, "cameraCapture"))
+                assertEquals(CallPhase.IDLE, engine.state.value.phase)
+            }
+            engine.prepare(meeting)
+            actor(engine) { assertEquals(CallPhase.PREJOIN, engine.state.value.phase) }
+        } finally { finish(engine) }
+    }
+
     @Test fun manualReconnectReopensSameMeetingOnceAndStopsDevices(): Unit = runBlocking {
         val first = IdleSignaling()
         val replacement = IdleSignaling()
@@ -282,6 +337,106 @@ class CallLifecyclePriorityTest {
             release.complete(Unit)
             finish(engine)
         }
+    }
+
+    @Test fun replacedDeadlineCannotFailNextNegotiationInSameConnection() {
+        val engine = newEngine(unavailable(MeetingsRepository::class.java))
+        val deadline = CallEngine::class.java.getDeclaredMethod("deadline", java.lang.Long.TYPE, String::class.java)
+            .apply { isAccessible = true }
+        try {
+            engine.prepare(meeting)
+            val replaced = CompletableDeferred<Unit>()
+            enqueue(engine) {
+                deadline.invoke(engine, 0L, "Expired offer")
+                // The old timeout is already queued behind this command. Cancelling its Job alone is too late.
+                field<kotlinx.coroutines.Job>(engine, "timer").join()
+                deadline.invoke(engine, 60_000L, "Next offer")
+                replaced.complete(Unit)
+            }
+            runBlocking { withTimeout(5_000) { replaced.await() } }
+            actor(engine) { assertEquals(CallPhase.PREJOIN, engine.state.value.phase) }
+        } finally { finish(engine) }
+    }
+
+    @Test fun switchErrorFromReleasedCameraCannotReachReplacement() {
+        val engine = newEngine(unavailable(MeetingsRepository::class.java))
+        val handler = CompletableDeferred<CameraVideoCapturer.CameraSwitchHandler>()
+        val capture = object : CameraVideoCapturer, VideoCapturer by OwnedCapture() {
+            override fun switchCamera(callback: CameraVideoCapturer.CameraSwitchHandler) { handler.complete(callback) }
+            override fun switchCamera(callback: CameraVideoCapturer.CameraSwitchHandler, name: String) = switchCamera(callback)
+        }
+        try {
+            engine.prepare(meeting)
+            actor(engine) {
+                setField(engine, "cameraCapture", capture)
+                state(engine).value = engine.state.value.copy(camera = true)
+            }
+            engine.switchCamera()
+            val callback = runBlocking { withTimeout(5_000) { handler.await() } }
+            engine.camera(false)
+            actor(engine) { setField(engine, "cameraCapture", OwnedCapture()) }
+            callback.onCameraSwitchError("late")
+            actor(engine) { assertNull(engine.state.value.error) }
+        } finally { finish(engine) }
+    }
+
+    @Test fun terminalDisconnectDuringReconnectIsNotRetried() {
+        val calls = AtomicInteger()
+        val repository = object : CallRepository {
+            override suspend fun openCall(conferenceId: String): CallSignaling {
+                calls.incrementAndGet()
+                throw com.meetspace.core.data.CallDisconnected(false)
+            }
+        }
+        val engine = CallEngine(InstrumentationRegistry.getInstrumentation().targetContext, repository, unavailable(MeetingsRepository::class.java))
+        try {
+            actor(engine) {
+                state(engine).value = CallState(phase = CallPhase.CONNECTED, conferenceId = meeting.id)
+                setField(engine, "wanted", true)
+            }
+            engine.reconnectMeeting()
+            assertTrue(waitUntil(5_000) { calls.get() > 0 })
+            actor(engine) { assertEquals(CallPhase.FAILED, engine.state.value.phase) }
+            assertEquals(1, calls.get())
+        } finally { finish(engine) }
+    }
+
+    @Test fun cameraDisconnectStopsOnlyItsOwnCaptureAndPreservesTheCall() {
+        val engine = newEngine(unavailable(MeetingsRepository::class.java))
+        val capture = OwnedCapture()
+        val next = OwnedCapture()
+        try {
+            val events = CallEngine::class.java.declaredClasses.single { it.simpleName == "CameraEvents" }
+                .getDeclaredConstructor(CallEngine::class.java).apply { isAccessible = true }
+                .newInstance(engine) as CameraVideoCapturer.CameraEventsHandler
+            actor(engine) {
+                state(engine).value = CallState(phase = CallPhase.CONNECTED, conferenceId = meeting.id, camera = true, microphone = true)
+                setField(engine, "cameraCapture", capture)
+                setField(engine, "cameraEvents", events)
+            }
+            events.onCameraClosed()
+            actor(engine) { assertFalse(capture.stopped.get()) }
+            events.onCameraDisconnected()
+            actor(engine) {
+                assertTrue(capture.stopped.get())
+                assertNull(field<Any?>(engine, "cameraCapture"))
+                assertFalse(engine.state.value.camera)
+                assertTrue(engine.state.value.microphone)
+                assertEquals(CallPhase.CONNECTED, engine.state.value.phase)
+                assertNotNull(engine.state.value.error)
+                setField(engine, "cameraCapture", next)
+                state(engine).value = engine.state.value.copy(camera = true, error = null)
+            }
+            events.onCameraError("late")
+            events.onCameraFreezed("late")
+            engine.camera(false, expectedDirectCallId = meeting.id)
+            engine.camera(false, expectedConferenceId = "previous")
+            actor(engine) {
+                assertFalse(next.stopped.get())
+                assertTrue(engine.state.value.camera)
+                assertNull(engine.state.value.error)
+            }
+        } finally { finish(engine) }
     }
 
     private class OwnedCapture : VideoCapturer {

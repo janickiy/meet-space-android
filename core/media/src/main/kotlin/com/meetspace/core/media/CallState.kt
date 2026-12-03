@@ -32,6 +32,10 @@ data class CallState(
     val remoteMutedMicrophoneIds: Set<String> = emptySet(),
 ) {
     val visible: Boolean get() = phase != CallPhase.IDLE
+
+    fun withoutTelemetry(): CallState =
+        if (microphoneLevels.isEmpty() && diagnostics == CallDiagnostics()) this
+        else copy(diagnostics = CallDiagnostics(), microphoneLevels = emptyMap())
     fun microphoneEnabled(id: String): Boolean = id.isNotBlank() &&
         if (id == participantId) microphone && !microphoneBlocked
         else participants.any { it.id == id && it.online && !it.microphoneBlocked && id !in remoteMutedMicrophoneIds &&
@@ -46,10 +50,27 @@ data class CallState(
 class VideoFeed internal constructor(private val track: VideoTrack, val eglContext: EglBase.Context) {
     private val sinks = mutableSetOf<VideoSink>()
     private var closed = false
-    @Synchronized fun attach(sink: VideoSink) { if (!closed && sinks.add(sink)) track.addSink(sink) }
-    @Synchronized fun detach(sink: VideoSink) { if (sinks.remove(sink) && !closed) track.removeSink(sink) }
+    @Synchronized fun attach(sink: VideoSink) {
+        if (closed || !sinks.add(sink)) return
+        try {
+            track.addSink(sink)
+        } catch (error: Exception) {
+            // The SDK records the sink before calling nativeAddSink.
+            detach(sink)
+            throw error
+        }
+    }
+    @Synchronized fun detach(sink: VideoSink) {
+        if (sinks.remove(sink)) removeSink(sink)
+    }
+    private fun removeSink(sink: VideoSink) {
+        // A disposed SDK track cannot accept further JNI calls. Still release the other renderers.
+        try { track.removeSink(sink) } catch (_: IllegalStateException) { }
+    }
     @Synchronized internal fun close() {
         if (closed) return
-        sinks.forEach(track::removeSink); sinks.clear(); closed = true
+        closed = true
+        sinks.forEach(::removeSink)
+        sinks.clear()
     }
 }

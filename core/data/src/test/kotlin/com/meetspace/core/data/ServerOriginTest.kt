@@ -14,6 +14,15 @@ class ServerOriginTest {
         assertEquals("https://[::1]:8443", ServerOrigin.normalize("https://[::1]:8443"))
     }
 
+    @Test fun `building a request still requires an HTTPS origin without user info`() {
+        val url = ServerOrigin.url("https://example.test:8443", "/api/v1/auth/me")
+        assertEquals("https://example.test:8443/api/v1/auth/me", url.toString())
+        listOf("http://example.test", "https://user@example.test", "https://example.test/api").forEach { origin ->
+            val error = assertThrows(AppFailure::class.java) { ServerOrigin.url(origin, "/version") }
+            assertEquals(FailureKind.INVALID_URL, error.kind)
+        }
+    }
+
     @Test fun `unsafe and ambiguous URL inputs fail locally`() {
         listOf(
             "", "example.com", "http://example.com", "https://user:password@example.com",

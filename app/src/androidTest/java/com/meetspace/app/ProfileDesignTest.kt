@@ -1,6 +1,7 @@
 package com.meetspace.app
 
 import android.graphics.Bitmap
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
@@ -97,12 +98,18 @@ class ProfileDesignTest {
         compose.onNodeWithTag("account-card-second").performScrollTo().performClick()
         assertEquals("second", selected)
         compose.onNodeWithTag("account-add").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertTrue(compose.activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+        }
         assertEquals(0, added)
         compose.onNodeWithTag("account-add-email").performScrollTo().performTextInput("second@example.test")
         compose.onNodeWithTag("account-add-password").performScrollTo().performTextInput("synthetic-password")
         compose.onNodeWithTag("account-add-submit").performScrollTo().performClick()
         assertEquals(1, added)
         compose.onNodeWithTag("account-add-cancel").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(0, compose.activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+        }
         compose.onNodeWithTag("account-delete").performScrollTo().performClick()
         compose.onNodeWithTag("account-delete-password").performTextInput("synthetic-password")
         compose.onNodeWithTag("account-delete-confirm").assertIsNotEnabled()
@@ -122,6 +129,11 @@ class ProfileDesignTest {
         assertNull(submitted)
         compose.onNodeWithTag("account-add-submit").performScrollTo().performClick()
         assertEquals(listOf("https://team.example", "new@example.test", "synthetic-password", "Новое имя", "synthetic-password"), submitted)
+        compose.onNodeWithTag("account-add-submit").assertIsNotEnabled()
+        compose.onNodeWithTag("account-add-password").performScrollTo().performTextInput("new-synthetic-password")
+        compose.onNodeWithTag("account-add-submit").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag("account-add-confirm").performScrollTo().performTextInput("new-synthetic-password")
+        compose.onNodeWithTag("account-add-submit").performScrollTo().assertIsEnabled()
         compose.onNodeWithTag("account-add-cancel").performScrollTo().performClick()
         compose.onNodeWithTag("account-add").performScrollTo().assertIsDisplayed()
     }
@@ -156,6 +168,7 @@ class ProfileDesignTest {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("designScreenshots") == "true")
         val screen = args.getString("designScreen", "profile")
+        assumeTrue("Credential entry is protected from screenshots", screen != "account-add-account")
         val theme = args.getString("designTheme", "dark")
         val scrollTag = args.getString("designScrollTag")?.takeIf { it.isNotBlank() }
         val captureRepository = if (screen.startsWith("account-")) repository.copy(profiles = repository.profiles +
