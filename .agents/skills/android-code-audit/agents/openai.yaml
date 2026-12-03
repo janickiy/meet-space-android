@@ -1,0 +1,4 @@
+interface:
+  display_name: "Аудит MeetSpace Android"
+  short_description: "8 этапов аудита, исправления и проверки MeetSpace Android"
+  default_prompt: "Используй $android-code-audit и выполни этапы 01–08 для MeetSpace Android с исправлениями, тестами и отчётом после каждого этапа."
