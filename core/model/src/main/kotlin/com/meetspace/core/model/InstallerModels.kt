@@ -44,6 +44,7 @@ data class InstallPlan(
     val missingDockerPlugins: List<String> = emptyList(),
     val imageArchiveSha256: String? = null,
     val imageArchiveBytes: Long? = null,
+    val nginxProxyPort: Int? = null,
 )
 data class InstallTicket(val endpoint: SshEndpoint, val plan: InstallPlan, val jobId: String) {
     val planHash: String get() = plan.existingPlanHash ?: plan.hash

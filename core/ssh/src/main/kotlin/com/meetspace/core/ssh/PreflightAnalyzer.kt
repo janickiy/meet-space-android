@@ -5,6 +5,7 @@ import java.net.InetAddress
 
 object PreflightAnalyzer {
     private val fields = setOf("protocol", "kernel", "arch", "distro", "distro_version", "cpu", "ram_kib", "disk_kib", "uid", "sudo", "docker", "docker_access", "compose", "existing_containers", "existing_paths", "ports_known", "tcp_80", "tcp_443", "tcp_3478", "tcp_5349", "tcp_50010", "udp_3478", "udp_50010", "udp_relay_busy", "dns_domain", "dns_ssh", "firewall", "complete")
+    private val nginxFields = setOf("nginx_shared", "tcp_19080")
 
     fun analyze(request: SshRequest, hostKey: SshHostKey, stdout: String, network: NetworkReadiness = NetworkReadiness()): PreflightReport {
         val verified = SshInputValidator.validateRequest(request)
@@ -45,17 +46,27 @@ object PreflightAnalyzer {
             if (data["docker_access"] == "yes") "Daemon доступен. Этот доступ обычно равносилен root; будущий план должен учитывать эту границу прав." else "Доступ не подтверждён; отсутствие ответа не означает отсутствие контейнеров.")
         val compose = data.getValue("compose")
         add("compose", "Docker Compose v2", if (isVersion(compose) && compose.removePrefix("v").substringBefore('.') == "2") PreflightLevel.PASS else PreflightLevel.WARN,
-            if (isVersion(compose)) "Обнаружена версия $compose; для production нужен совместимый Compose v2." else "Compose v2 не обнаружен или проверка недоступна. Ничего не устанавливалось.")
+            if (isVersion(compose)) "Обнаружена версия $compose; для production нужен совместимый Compose v2." else "Docker Compose v2 отсутствует или недоступен для проверки. Установка компонентов не выполнялась.")
         val existing = data["existing_paths"] == "yes" || data["existing_containers"] == "yes"
         add("existing-install", "Существующая установка", if (existing) PreflightLevel.BLOCKED else PreflightLevel.UNKNOWN,
-            if (existing) "Есть каталоги или контейнеры с именами MeetSpace/Meetrix/meeting. Нужны отдельный план обновления и backup; файлы и контейнеры не менялись." else "В известных путях установка не обнаружена. Другие пути, volumes и недоступный Docker не проверены; отсутствие установки не доказано.")
+            if (existing) "Есть каталоги или контейнеры с именами MeetSpace/Meetrix/meeting. Нужны отдельный план обновления и backup; файлы и контейнеры не менялись." else "Существующая установка MeetSpace не обнаружена. Некоторые каталоги и ресурсы Docker остались непроверенными")
         val portsKnown = data["ports_known"] == "yes"
-        for (field in listOf("tcp_80", "tcp_443", "tcp_3478", "tcp_5349", "tcp_50010", "udp_3478", "udp_50010")) {
+        val sharedNginx = data["nginx_shared"] == "yes"
+        val ports = listOf("tcp_80", "tcp_443", "tcp_3478", "tcp_5349", "tcp_50010", "udp_3478", "udp_50010")
+        for (field in if (sharedNginx) ports + "tcp_19080" else ports) {
             val protocol = field.substringBefore('_').uppercase()
             val port = field.substringAfter('_')
             val busy = data[field] == "busy"
-            add("port-$field", "Порт $port/$protocol", when { !portsKnown -> PreflightLevel.UNKNOWN; busy && field == "tcp_80" -> PreflightLevel.WARN; busy -> PreflightLevel.BLOCKED; else -> PreflightLevel.PASS },
-                when { !portsKnown -> "ss недоступен: состояние порта неизвестно."; busy -> "Есть локальный listener. Необходим план proxy/совместного размещения; существующий сервис не останавливался."; else -> "Локальный listener не обнаружен. Внешняя доступность через firewall/NAT этим не доказана." })
+            val sharedPort = sharedNginx && busy && field in setOf("tcp_80", "tcp_443")
+            add("port-$field", if (field == "tcp_19080") "Внутренний порт $port/$protocol" else "Порт $port/$protocol",
+                when { !portsKnown -> PreflightLevel.UNKNOWN; sharedPort || busy && field == "tcp_80" -> PreflightLevel.WARN; busy -> PreflightLevel.BLOCKED; else -> PreflightLevel.PASS },
+                when {
+                    !portsKnown -> "ss недоступен: состояние порта неизвестно."
+                    sharedPort -> "Порт используется действующим Nginx. При подготовке плана установщик проверит конфигурацию для ${verified.domain}."
+                    busy -> "Порт используется другой службой. Для продолжения установки необходимо настроить совместную работу сервисов. Изменения не вносились."
+                    field == "tcp_19080" -> "Внутренний порт MeetSpace свободен."
+                    else -> "Порт не занят. Внешняя доступность через firewall/NAT не подтверждена."
+                })
         }
         val relay = number(data, "udp_relay_busy", allowZero = true)
         add("port-udp-relay", "TURN relay 49160–49259/UDP", when { !portsKnown || relay == null -> PreflightLevel.UNKNOWN; relay > 0 -> PreflightLevel.BLOCKED; else -> PreflightLevel.PASS },
@@ -76,16 +87,17 @@ object PreflightAnalyzer {
         if (stdout.toByteArray().size > 65_536) invalid()
         val result = linkedMapOf<String, String>()
         val lines = stdout.lineSequence().filter(String::isNotEmpty).toList()
-        if (lines.size != fields.size) invalid()
+        if (lines.size !in setOf(fields.size, fields.size + nginxFields.size)) invalid()
         for (line in lines) {
             if (line.length > 600 || line.any { it.isISOControl() && it != '\t' }) invalid()
             val parts = line.split('\t')
-            if (parts.size != 3 || parts[0] != "MSPF1" || parts[1] !in fields || result.containsKey(parts[1])) invalid()
+            if (parts.size != 3 || parts[0] != "MSPF1" || parts[1] !in fields && parts[1] !in nginxFields || result.containsKey(parts[1])) invalid()
             val value = parts[2]
             if (value.length > 512 || !value.matches(Regex("[a-zA-Z0-9.,:_+/-]*"))) invalid()
             result[parts[1]] = value
         }
-        if (result.keys != fields || result["protocol"] != "1" || result["complete"] != "1") invalid()
+        if (result.keys != fields && result.keys != fields + nginxFields || result["protocol"] != "1" || result["complete"] != "1") invalid()
+        if (result.keys.containsAll(nginxFields) && (result["nginx_shared"] !in setOf("yes", "no") || result["tcp_19080"] !in setOf("busy", "free"))) invalid()
         for (field in listOf("tcp_80", "tcp_443", "tcp_3478", "tcp_5349", "tcp_50010", "udp_3478", "udp_50010")) if (result[field] !in setOf("busy", "free")) invalid()
         if (result["sudo"] !in setOf("root", "noninteractive", "unavailable") || result["ports_known"] !in setOf("yes", "no")) invalid()
         return result

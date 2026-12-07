@@ -38,12 +38,22 @@ object PreflightProbe {
         if [ -d /opt/meetrix ] || [ -d /etc/meetrix ] || [ -d /opt/meetspace ] || [ -d /etc/meetspace ]; then emit existing_paths yes; else emit existing_paths no; fi
         tcp_ports=''
         udp_ports=''
-        if command -v ss >/dev/null 2>&1 && tcp_rows=${'$'}(limited ss -H -ltn 2>/dev/null) && udp_rows=${'$'}(limited ss -H -lun 2>/dev/null); then
+        if command -v ss >/dev/null 2>&1 && tcp_rows=${'$'}(limited ss -H -ltnp 2>/dev/null) && udp_rows=${'$'}(limited ss -H -lun 2>/dev/null); then
           emit ports_known yes
           tcp_ports=${'$'}(printf '%s\n' "${'$'}tcp_rows" | awk '{p=${'$'}4; sub(/^.*:/,"",p); if(p ~ /^[0-9]+${'$'}/) print p}')
           udp_ports=${'$'}(printf '%s\n' "${'$'}udp_rows" | awk '{p=${'$'}4; sub(/^.*:/,"",p); if(p ~ /^[0-9]+${'$'}/) print p}')
         else emit ports_known no; fi
-        for p in 80 443 3478 5349 50010; do
+        nginx_shared=no
+        if limited systemctl is-active --quiet nginx && [ "${'$'}uid" != 0 ]; then
+          privileged_rows=${'$'}(limited sudo -n ss -H -ltnp 2>/dev/null) && tcp_rows="${'$'}privileged_rows"
+        fi
+        if limited systemctl is-active --quiet nginx && printf '%s\n' "${'$'}{tcp_rows:-}" | awk '
+          { p=${'$'}4; sub(/^.*:/,"",p); if (p==80 || p==443) {found=1; if (${'$'}0 !~ /"nginx",pid=/) foreign=1} }
+          END { exit !(found && !foreign) }'; then
+          nginx_shared=yes
+        fi
+        emit nginx_shared "${'$'}nginx_shared"
+        for p in 80 443 3478 5349 50010 19080; do
           if printf '%s\n' "${'$'}tcp_ports" | grep -qx "${'$'}p"; then emit "tcp_${'$'}p" busy; else emit "tcp_${'$'}p" free; fi
         done
         for p in 3478 50010; do

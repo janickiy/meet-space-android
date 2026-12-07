@@ -35,6 +35,7 @@ internal class AndroidSshInstallerRepository(private val context: Context, priva
     private val bundle by lazy { testBundle ?: InstallerBundle(InstallerBundle.names.associateWith { name -> context.assets.open(name).use { it.readBytes() } }) }
     private val bundles by lazy {
         if (testBundle != null) InstallerBundles(bundle) else InstallerBundles(bundle, listOf(
+            InstallerBundle(InstallerBundle.names.associateWith { name -> context.assets.open("0.6.22/$name").use { it.readBytes() } }),
             InstallerBundle(InstallerBundle.names.associateWith { name -> context.assets.open("0.6.1-build46/$name").use { it.readBytes() } }),
             InstallerBundle(InstallerBundle.names.associateWith { name -> context.assets.open("0.6.1-build45/$name").use { it.readBytes() } }),
             InstallerBundle(InstallerBundle.names.associateWith { name -> context.assets.open("0.6.0-build43/$name").use { it.readBytes() } }),
@@ -126,6 +127,7 @@ internal fun installerPlanRequest(options: InstallOptions): JsonObject = buildJs
         put("publicIpv4", options.publicIpv4.trim())
         put("acmeEmail", options.acmeEmail.trim())
         put("imageMode", options.imageMode.wire)
+        put("allowSharedNginx", true)
         if (options.imageMode == InstallImageMode.IMAGES) put("imageRelease", "latest")
         options.admin?.let { admin ->
             require(admin.isValid())

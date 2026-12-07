@@ -28,6 +28,14 @@ class PreflightAnalyzerTest {
         val result = report(mapOf("ports_known" to "no"))
         assertTrue(result.checks.filter { it.id.startsWith("port-") }.all { it.level == PreflightLevel.UNKNOWN })
     }
+    @Test fun existingNginxMakesPublicPortsShareableButItsLoopbackPortMustBeFree() {
+        val nginx = mapOf("tcp_80" to "busy", "tcp_443" to "busy", "nginx_shared" to "yes", "tcp_19080" to "free")
+        val available = report(nginx)
+        assertFalse(available.hasBlockers)
+        assertEquals(PreflightLevel.WARN, available.check("port-tcp_443").level)
+        assertEquals(PreflightLevel.PASS, available.check("port-tcp_19080").level)
+        assertTrue(report(nginx + ("tcp_19080" to "busy")).hasBlockers)
+    }
     @Test fun lowResourcesAreExplicitEstimatesAndNotUnsupportedPlatform() {
         val result = report(mapOf("cpu" to "1", "ram_kib" to "2097152", "disk_kib" to "12582912"))
         for (id in listOf("cpu", "ram", "disk")) assertEquals(PreflightLevel.WARN, result.check(id).level)

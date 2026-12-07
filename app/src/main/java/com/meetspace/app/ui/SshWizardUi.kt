@@ -361,7 +361,7 @@ private fun SshResults(state: SshWizardUiState, onInstall: (() -> Unit)?, onRepe
         SshEndpointLabel(report.endpoint)
         onInstall?.let { SshButton("Подготовить план установки", it, !state.busy, "ssh-install") }
         SshAlert("План установки ещё не создан. Изменения на сервере не выполнялись.", modifier = Modifier.testTag("ssh-no-install"))
-        if (report.hasBlockers) SshAlert("Обнаружены препятствия. Устраните их и повторите проверку перед установкой.", error = true)
+        if (report.hasBlockers) SshAlert("При проверке сервера обнаружены проблемы. Устраните их и повторите проверку.", error = true)
         else SshNote("Предупреждения и неизвестные параметры требуют внимания перед установкой.")
         SshCard {
             SshSectionTitle("Проверка сервера")

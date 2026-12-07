@@ -499,6 +499,10 @@ private fun InstallPlanCard(plan: InstallPlan) {
             InstallMetadata("Docker", dockerAction)
             InstallMetadata("HTTPS-сертификат", "Let's Encrypt · автоматический")
             InstallMetadata("Обновление сертификата", "Автоматически")
+            plan.nginxProxyPort?.let { port ->
+                InstallMetadata("Веб-сервер", "Действующий Nginx")
+                InstallMetadata("Внутренний адрес MeetSpace", "127.0.0.1:$port")
+            }
         }
         if (compact) Text("Для небольшой нагрузки: 2 CPU, 4 ГБ RAM и около 20 ГБ свободного диска (18 ГиБ). Параллельные встречи и запись требуют больше ресурсов: рекомендуются 4 CPU, 8 ГБ RAM и 30 ГиБ свободного диска. Доступная нагрузка зависит от участников и качества видео.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.testTag("install-resource-guidance"))
@@ -522,6 +526,10 @@ private fun InstallPlanCard(plan: InstallPlan) {
             else "скачать исходники выбранного commit основной ветки; собрать образы приложения и админки"
         Text("$dockerAction; $imageAction; создать /opt/meetspace, секреты и закрытые тома; сохранить копию БД; выполнить миграции; настроить HTTPS/WSS и TURN; проверить готовность.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (plan.nginxProxyPort != null) {
+            Text("Установщик добавит отдельный сайт ${plan.options.domain} и применит конфигурацию Nginx без остановки службы.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
     InstallFormSection("Сеть и важные условия") {
         val adminPort = plan.options.admin?.httpsPort?.let { ", $it (админка)" }.orEmpty()

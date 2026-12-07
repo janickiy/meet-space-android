@@ -23,6 +23,7 @@ class InstallerPlanRequestTest {
         assertEquals(buildJsonObject {
             put("domain", "meet.example.com"); put("publicIpv4", "8.8.8.8"); put("acmeEmail", "owner@example.com")
             put("imageMode", "source")
+            put("allowSharedNginx", true)
             put("admin", buildJsonObject { put("username", "owner"); put("httpsPort", 9443) })
             put("smtp", buildJsonObject {
                 put("host", "smtp.example.com"); put("port", 465); put("from", "meet@example.com")

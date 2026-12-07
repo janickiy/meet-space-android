@@ -65,7 +65,12 @@ internal class InstallerBundle(private val files: Map<String, ByteArray>, allowT
             require(value.string("commit") == release.string("commit"))
             require(value.string("releaseVersion") == release.string("version"))
             val options = value.getValue("options").jsonObject
-            require(options.keys.all { it in setOf("domain", "publicIpv4", "acmeEmail", "smtp", "imageMode", "imageRelease", "admin") })
+            require(options.keys.all { it in setOf("domain", "publicIpv4", "acmeEmail", "smtp", "imageMode", "imageRelease", "admin", "allowSharedNginx") })
+            val nginxProxyPort = value["ingress"]?.jsonObject?.let { ingress ->
+                require(options["allowSharedNginx"]?.jsonPrimitive?.boolean == true)
+                require(ingress.keys == setOf("mode", "loopbackPort") && ingress.string("mode") == "nginx")
+                ingress.getValue("loopbackPort").jsonPrimitive.int.also { require(it == 19080) }
+            }
             val mode = options.optional("imageMode")?.let { wire -> InstallImageMode.entries.single { it.wire == wire } } ?: InstallImageMode.SOURCE
             val requestedRelease = options.optional("imageRelease") ?: "latest"
             require(validImageRelease(requestedRelease))
@@ -98,7 +103,7 @@ internal class InstallerBundle(private val files: Map<String, ByteArray>, allowT
                 value.getValue("expiresAt").jsonPrimitive.long, value.optional("existingJobId"), value.optional("existingPlanHash"),
                 value["sourceLock"]?.jsonObject?.let { "${it.string("channel")}: ${it.string("ref")}" }, release.string("sourceSha256"), resourceProfile,
                 dockerInstalled && missingDockerPlugins.isNotEmpty(), missingDockerPlugins,
-                imageLock?.string("sha256"), imageLock?.getValue("sizeBytes")?.jsonPrimitive?.long)
+                imageLock?.string("sha256"), imageLock?.getValue("sizeBytes")?.jsonPrimitive?.long, nginxProxyPort)
         } catch (_: Exception) { throw InstallFailure("PLAN_INVALID") }
     }
     /** Only the selected upstream snapshot varies; executable policy and infrastructure stay signed. */
