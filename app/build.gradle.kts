@@ -19,7 +19,7 @@ android {
         targetSdk = 36
         buildConfigField("boolean", "FCM_CONFIGURED", firebaseConfigured.toString())
         manifestPlaceholders["fcmConfigured"] = firebaseConfigured.toString()
-        versionCode = 68
+        versionCode = 69
         versionName = "0.6.23"
         testInstrumentationRunner = "com.meetspace.app.MeetSpaceTestRunner"
     }

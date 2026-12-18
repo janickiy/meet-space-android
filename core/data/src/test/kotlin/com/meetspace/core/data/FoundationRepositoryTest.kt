@@ -929,13 +929,25 @@ class FoundationRepositoryTest {
 
     @Test fun `a request from the previous login is stale even for the same account`() = runBlocking {
         connectAndLogin()
+        val writing = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        credentials.beforeWrite = {
+            writing.complete(Unit)
+            resume.await()
+        }
         enqueueLogin("next-access", "next-cookie"); enqueueMe(); enqueueCapabilities()
         server.enqueue(json("{}", 403))
-        val login = async(start = CoroutineStart.UNDISPATCHED) {
+        val login = async {
             repository.login("test@example.com", "synthetic-password")
         }
-        val queued = async(start = CoroutineStart.UNDISPATCHED) {
-            failure { repository.updateDisplayName("Old draft") }
+        val queued = try {
+            withTimeout(5_000) { writing.await() }
+            // Capture the previous identity before the new credentials are committed.
+            async(start = CoroutineStart.UNDISPATCHED) {
+                failure { repository.updateDisplayName("Old draft") }
+            }
+        } finally {
+            resume.complete(Unit)
         }
         login.await()
         assertEquals(FailureKind.CONFLICT, queued.await().kind)

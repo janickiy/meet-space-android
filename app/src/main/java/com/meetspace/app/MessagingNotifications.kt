@@ -39,7 +39,7 @@ class MessagingNotifications internal constructor(private val context: Context, 
         }
         val devices = localDevicePreferences(context)
         val appSound = foreground() && (devices.signalVolume != 100 || devices.signalOutput != com.meetspace.app.ui.SpeakerPreference.DEFAULT)
-        val notification = NotificationCompat.Builder(context, channelId).setSmallIcon(R.drawable.ic_meetspace)
+        val notification = NotificationCompat.Builder(context, channelId).setSmallIcon(R.drawable.ic_meetspace_monochrome)
             .setContentTitle("MeetSpace").setContentText(text).setContentIntent(open).setAutoCancel(true)
             // A custom foreground gain/route uses the same channel policy with one app-owned tone.
             // Background delivery retains Android's channel, volume and DND policy.

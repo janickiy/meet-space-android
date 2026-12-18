@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Single-color brand mark for system notifications and themed launcher icons. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="230" android:viewportHeight="230">
+    <group android:translateX="15" android:translateY="10">
+        <path android:fillColor="#FFFFFF" android:pathData="M52,0 a27,27 0,1 1,0 54 a27,27 0,1 1,0 -54 Z" />
+        <path android:fillColor="#FFFFFF" android:pathData="M151,0 a27,27 0,1 1,0 54 a27,27 0,1 1,0 -54 Z" />
+        <path android:fillColor="#FFFFFF" android:pathData="M42 59C55 59 64 65 77 73L102 91 129 69C140 61 149 58 160 59C184 60 200 76 200 100V172C200 195 186 210 166 210C152 210 140 204 127 194L101 175 64 190C51 202 41 208 28 208C11 208 0 193 0 172V101C0 78 17 59 42 59Z" />
+    </group>
+</vector>

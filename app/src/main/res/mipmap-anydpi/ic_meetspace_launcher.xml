@@ -1,13 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@android:color/white" />
+    <background android:drawable="@drawable/ic_meetspace_launcher_background" />
     <foreground>
-        <!-- Keep the existing 220:230 artwork centered inside the adaptive safe zone. -->
         <inset
-            android:drawable="@drawable/ic_meetspace"
+            android:drawable="@drawable/ic_meetspace_launcher_foreground"
             android:insetLeft="25%"
             android:insetRight="25%"
-            android:insetTop="24%"
-            android:insetBottom="24%" />
+            android:insetTop="25%"
+            android:insetBottom="25%" />
     </foreground>
+    <monochrome>
+        <inset
+            android:drawable="@drawable/ic_meetspace_monochrome"
+            android:insetLeft="25%"
+            android:insetRight="25%"
+            android:insetTop="25%"
+            android:insetBottom="25%" />
+    </monochrome>
 </adaptive-icon>
