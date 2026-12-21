@@ -250,6 +250,33 @@ class InstallerUiTest {
         compose.onNodeWithTag("install-connect").performScrollTo().assertIsEnabled()
         compose.onNodeWithTag("install-resume").assertDoesNotExist();compose.onNodeWithTag("install-cancel").assertDoesNotExist()
     }
+    @Test fun separateHttpsPlanShowsOccupantPublicUrlAndExternalChallengeRoute() {
+        val separate = plan.copy(httpsPort = 8444, owner443 = "Docker · edge", httpMode = "external")
+        render(InstallerUiState(active = true, screen = InstallScreen.PLAN, endpoint = endpoint, plan = separate))
+        compose.onNodeWithTag("install-public-url").performScrollTo().assertTextContains("https://meet.example.com:8444")
+        compose.onNodeWithTag("install-https-owner").performScrollTo().assertTextContains("Docker · edge")
+        compose.onNodeWithTag("install-https-port").performScrollTo()
+            .assert(hasAnyDescendant(hasText("TCP 8444", substring = true)))
+        compose.onNodeWithTag("install-acme-route").performScrollTo()
+            .assertTextContains("/var/lib/meetspace-acme/meet.example.com/.well-known/acme-challenge/")
+    }
+
+    @Test fun recoveredTicketUsesAlternateHttpsPortForLoginAndRegistration() {
+        val saved = ticket.copy(plan = plan.copy(httpsPort = 8443, owner443 = "caddy"))
+        var registration: String? = null
+        var login: String? = null
+        render(InstallerUiState(active = true, screen = InstallScreen.PROGRESS, endpoint = endpoint, ticket = saved,
+            status = InstallStatus(saved.jobId, "completed", "readiness", installPhases, emptyList(), null)),
+            onConnect = { login = it }, onCreateAccount = { registration = it })
+        compose.onNodeWithTag("install-ready-url").performScrollTo().assertTextEquals("https://meet.example.com:8443")
+        compose.onNodeWithTag("install-register").performScrollTo().performClick()
+        compose.onNodeWithTag("install-login").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals("https://meet.example.com:8443", registration)
+            assertEquals(registration, login)
+        }
+    }
+
     @Test fun completedOffersAccountCreationAndLoginUsingTheVerifiedInstallationDomain() {
         var registrationOrigin:String?=null;var loginOrigin:String?=null
         render(InstallerUiState(active=true,screen=InstallScreen.PROGRESS,endpoint=endpoint,plan=plan,ticket=ticket,

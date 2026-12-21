@@ -366,10 +366,11 @@ private fun SshResults(state: SshWizardUiState, onInstall: (() -> Unit)?, onRepe
         SshCard {
             SshSectionTitle("Проверка сервера")
             Spacer(Modifier.height(14.dp))
-            report.checks.forEachIndexed { index, check ->
+            val checks = report.checks.sortedByDescending { it.id == "port-tcp_443" && it.level == PreflightLevel.WARN }
+            checks.forEachIndexed { index, check ->
                 if (index > 0) { HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant); Spacer(Modifier.height(16.dp)) }
                 SshCheckRow(check)
-                if (index != report.checks.lastIndex) Spacer(Modifier.height(16.dp))
+                if (index != checks.lastIndex) Spacer(Modifier.height(16.dp))
             }
         }
         SshButton("Повторить проверку", onRepeat, !state.busy, "ssh-repeat", primary = false)

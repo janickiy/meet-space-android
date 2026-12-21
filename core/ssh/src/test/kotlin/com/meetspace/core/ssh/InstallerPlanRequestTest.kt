@@ -12,6 +12,8 @@ class InstallerPlanRequestTest {
         val request = installerPlanRequest(original).getValue("options").jsonObject
         assertEquals("images", request.getValue("imageMode").jsonPrimitive.content)
         assertEquals("latest", request.getValue("imageRelease").jsonPrimitive.content)
+        assertEquals(JsonPrimitive(true), request["allowSharedNginx"])
+        assertEquals(JsonPrimitive(true), request["allowAlternateHttps"])
         assertEquals("v0.6.0-prebuilt.previous", original.imageRelease)
     }
 
@@ -24,6 +26,7 @@ class InstallerPlanRequestTest {
             put("domain", "meet.example.com"); put("publicIpv4", "8.8.8.8"); put("acmeEmail", "owner@example.com")
             put("imageMode", "source")
             put("allowSharedNginx", true)
+            put("allowAlternateHttps", true)
             put("admin", buildJsonObject { put("username", "owner"); put("httpsPort", 9443) })
             put("smtp", buildJsonObject {
                 put("host", "smtp.example.com"); put("port", 465); put("from", "meet@example.com")

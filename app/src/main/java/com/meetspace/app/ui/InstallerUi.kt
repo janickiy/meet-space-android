@@ -93,7 +93,7 @@ fun InstallerUi(
                         if (status.state == "completed") {
                             val completedPlan = state.plan ?: state.ticket?.plan
                             val domain = completedPlan?.options?.domain?.takeIf { it.isNotBlank() }
-                            val origin = domain?.let { "https://$it" }
+                            val origin = completedPlan?.publicOrigin?.takeIf { domain != null }
                             // A server-discovered job's response reflects the current request options.
                             val admin = completedPlan?.takeIf { it.existingJobId == null }?.options?.admin
                             if (domain != null && admin != null) InstallAdministratorReady(admin, domain)
@@ -245,7 +245,10 @@ private fun InstallationStatusCard(state: InstallerUiState, status: InstallStatu
     if (complete) {
         InstallFormSection(gap = 14.dp) {
             Text("АДРЕС ВАШЕГО ПРОСТРАНСТВА", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text((state.plan ?: state.ticket?.plan)?.options?.domain.orEmpty(), fontSize = 20.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold)
+            SelectionContainer {
+                Text((state.plan ?: state.ticket?.plan)?.publicOrigin.orEmpty(), fontSize = 20.sp, lineHeight = 28.sp,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.testTag("install-ready-url"))
+            }
             Text("Let's Encrypt · HTTPS проверен с VPS", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(statusText, style = MaterialTheme.typography.bodySmall, color = onboardingTone(0xFF23785E, 0xFF95DEBF),
                 modifier = Modifier.testTag("install-status").semantics { liveRegion = LiveRegionMode.Polite })
@@ -486,7 +489,12 @@ private fun InstallPlanCard(plan: InstallPlan) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             InstallMetadata("Способ", if (images) "Готовые образы" else "Сборка на сервере", "install-image-mode")
             InstallMetadata("Режим ресурсов", if (compact) "Компактный" else "Стандартный", "install-resource-profile")
-            InstallMetadata("Адрес", "https://${plan.options.domain}")
+            InstallMetadata("Адрес", plan.publicOrigin, "install-public-url")
+            if (plan.httpsPort != 443) {
+                InstallMetadata("Порт 443 занят", plan.owner443 ?: "служба не определена", "install-https-owner")
+                InstallNotice("MeetSpace будет работать на отдельном порту ${plan.httpsPort}. Откройте TCP ${plan.httpsPort} в сетевом экране VPS и у провайдера. Сервис на 443 продолжит работу.",
+                    modifier = Modifier.testTag("install-https-port"))
+            }
             InstallMetadata("IPv4", plan.options.publicIpv4)
             InstallMetadata("Архитектура", plan.architecture)
             InstallMetadata("Версия", plan.version)
@@ -526,14 +534,19 @@ private fun InstallPlanCard(plan: InstallPlan) {
             else "скачать исходники выбранного commit основной ветки; собрать образы приложения и админки"
         Text("$dockerAction; $imageAction; создать /opt/meetspace, секреты и закрытые тома; сохранить копию БД; выполнить миграции; настроить HTTPS/WSS и TURN; проверить готовность.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (plan.nginxProxyPort != null) {
-            Text("Установщик добавит отдельный сайт ${plan.options.domain} и применит конфигурацию Nginx без остановки службы.",
+        if (plan.httpMode == "nginx") {
+            val role = if (plan.nginxProxyPort == null) " только на порту 80 для проверки домена и перенаправления на ${plan.publicOrigin}" else ""
+            Text("Установщик добавит в Nginx сайт ${plan.options.domain}$role и применит конфигурацию без остановки службы.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (plan.httpMode == "external") {
+            InstallNotice("Порт 80 обслуживает другой веб-сервер. Для выпуска и продления сертификата настройте на нём выдачу файлов по адресу http://${plan.options.domain}/.well-known/acme-challenge/ из каталога ниже. Установщик проверит доступ до запуска Docker.")
+            InstallMetadata("Каталог проверки домена", "/var/lib/meetspace-acme/${plan.options.domain}/.well-known/acme-challenge/", "install-acme-route", code = true)
         }
     }
     InstallFormSection("Сеть и важные условия") {
         val adminPort = plan.options.admin?.httpsPort?.let { ", $it (админка)" }.orEmpty()
-        Text("Публичные порты: TCP 80, 443, 3478, 5349, 50010$adminPort; UDP 3478, 50010, 49160–49259. Откройте их в firewall провайдера. Docker может обходить правила UFW. БД, Redis, RabbitMQ и S3 наружу не публикуются.",
+        Text("Откройте у провайдера TCP 80, ${plan.httpsPort}, 3478, 5349, 50010$adminPort и UDP 3478, 50010, 49160–49259. Docker может обходить правила UFW. БД, Redis, RabbitMQ и S3 наружу не публикуются.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text("Выбранные режим, версия и commit сохраняются на сервере; повторный запуск продолжает этот же план. Откат данных автоматически не выполняется. Копия БД локальная; внешние резервные копии настраиваются отдельно. Продление сертификата перезапускает TURN." +
             if (images) " Архив закреплён по SHA-256; переход к сборке требует отдельного выбора." else " Исходники и базовые образы закреплены, пакеты внутри сборки могут меняться.",

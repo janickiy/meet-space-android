@@ -3,9 +3,28 @@ package com.meetspace.core.ssh
 import com.meetspace.core.model.*
 import java.net.InetAddress
 
+private val webOwner = Regex("(?:docker:)?[A-Za-z0-9][A-Za-z0-9_.+-]{0,62}")
+
+private fun validWebPortOwners(value: String): Boolean = value.isEmpty() ||
+    (value.length <= 283 && value.split(',').let { it.size <= 4 && it.all(webOwner::matches) })
+
+internal fun webPortOwnerLabel(value: String): String {
+    require(validWebPortOwners(value))
+    if (value.isEmpty()) return "служба не определена"
+    return value.split(',').joinToString(", ") {
+        when {
+            it.startsWith("docker:") -> "Docker · ${it.removePrefix("docker:")}"
+            it == "nginx" -> "Nginx"
+            else -> it
+        }
+    }
+}
+
 object PreflightAnalyzer {
     private val fields = setOf("protocol", "kernel", "arch", "distro", "distro_version", "cpu", "ram_kib", "disk_kib", "uid", "sudo", "docker", "docker_access", "compose", "existing_containers", "existing_paths", "ports_known", "tcp_80", "tcp_443", "tcp_3478", "tcp_5349", "tcp_50010", "udp_3478", "udp_50010", "udp_relay_busy", "dns_domain", "dns_ssh", "firewall", "complete")
     private val nginxFields = setOf("nginx_shared", "tcp_19080")
+    private val probeFields = fields + nginxFields + setOf("nginx_http", "tcp_80_owner", "tcp_443_owner")
+    private val supportedSchemas = listOf(fields, fields + nginxFields, probeFields)
 
     fun analyze(request: SshRequest, hostKey: SshHostKey, stdout: String, network: NetworkReadiness = NetworkReadiness()): PreflightReport {
         val verified = SshInputValidator.validateRequest(request)
@@ -57,12 +76,22 @@ object PreflightAnalyzer {
             val protocol = field.substringBefore('_').uppercase()
             val port = field.substringAfter('_')
             val busy = data[field] == "busy"
-            val sharedPort = sharedNginx && busy && field in setOf("tcp_80", "tcp_443")
+            val webPort = field == "tcp_80" || field == "tcp_443"
             add("port-$field", if (field == "tcp_19080") "Внутренний порт $port/$protocol" else "Порт $port/$protocol",
-                when { !portsKnown -> PreflightLevel.UNKNOWN; sharedPort || busy && field == "tcp_80" -> PreflightLevel.WARN; busy -> PreflightLevel.BLOCKED; else -> PreflightLevel.PASS },
+                when { !portsKnown -> PreflightLevel.UNKNOWN; busy && (webPort || field == "tcp_19080") -> PreflightLevel.WARN; busy -> PreflightLevel.BLOCKED; else -> PreflightLevel.PASS },
                 when {
                     !portsKnown -> "ss недоступен: состояние порта неизвестно."
-                    sharedPort -> "Порт используется действующим Nginx. При подготовке плана установщик проверит конфигурацию для ${verified.domain}."
+                    busy && webPort -> {
+                        val owner = webPortOwnerLabel(data["${field}_owner"] ?: if (sharedNginx) "nginx" else "")
+                        val next = when {
+                            sharedNginx -> "Установщик проверит, можно ли добавить сайт ${verified.domain} в действующий Nginx."
+                            field == "tcp_443" -> "Установщик подберёт отдельный HTTPS-порт для MeetSpace и покажет адрес в плане."
+                            data["nginx_http"] == "yes" -> "Nginx сможет обслуживать проверку домена для выпуска сертификата."
+                            else -> "Для выпуска и продления сертификата потребуется доступ к файлам проверки домена через эту службу."
+                        }
+                        "Порт занят ($owner). $next"
+                    }
+                    busy && field == "tcp_19080" -> "Порт занят. Для связи с Nginx установщик подберёт другой внутренний порт."
                     busy -> "Порт используется другой службой. Для продолжения установки необходимо настроить совместную работу сервисов. Изменения не вносились."
                     field == "tcp_19080" -> "Внутренний порт MeetSpace свободен."
                     else -> "Порт не занят. Внешняя доступность через firewall/NAT не подтверждена."
@@ -76,7 +105,7 @@ object PreflightAnalyzer {
         val match = domainIps.any { it in sshIps }
         add("dns", "DNS домена", when { domainIps.isEmpty() -> PreflightLevel.WARN; match -> PreflightLevel.PASS; else -> PreflightLevel.WARN },
             when { domainIps.isEmpty() -> "Домен пока не разрешается или lookup недоступен. Настройте DNS перед будущим HTTPS запуском."; match -> "Есть IP, совпадающий с SSH host. Проверьте все A/AAAA, proxy и NAT; это не проверка ACME challenge."; else -> "DNS отвечает, но совпадение с IP SSH host не подтверждено. Возможны proxy/NAT; проверьте целевые A/AAAA." })
-        add("tls", "TLS домена с Android", if (network.tls == TlsReadiness.VALID) PreflightLevel.PASS else PreflightLevel.WARN,
+        add("tls", "TLS на порту 443 до установки", if (network.tls == TlsReadiness.VALID) PreflightLevel.PASS else PreflightLevel.WARN,
             when (network.tls) { TlsReadiness.VALID -> "HTTPS handshake прошёл с системным CA и проверкой имени. Это не подтверждает наличие MeetSpace или настройку renew."; TlsReadiness.INVALID_CERTIFICATE -> "Сертификат или HTTPS handshake не прошёл системную проверку. Обход TLS запрещён; сертификат не изменялся."; TlsReadiness.DNS_FAILURE -> "DNS с Android недоступен; TLS пока не проверен."; TlsReadiness.TIMEOUT -> "HTTPS не ответил в пределах timeout; готовность TLS не подтверждена."; else -> "HTTPS/TLS пока не подтверждён. Для нового сервера это ожидаемый пункт будущего плана." })
         add("firewall", "Firewall и внешняя сеть", PreflightLevel.UNKNOWN,
             when (data["firewall"]) { "ufw_active" -> "UFW активен. Правила не изменялись; cloud firewall/NAT и внешний TCP/UDP требуют отдельной проверки."; "nft_readable" -> "nftables доступен для чтения. Правила не изменялись; их корректность и cloud firewall/NAT не подтверждены."; else -> "Полная проверка firewall без изменения прав не выполнена. Проверьте host/cloud firewall, NAT и внешний TCP/UDP отдельно." })
@@ -87,17 +116,26 @@ object PreflightAnalyzer {
         if (stdout.toByteArray().size > 65_536) invalid()
         val result = linkedMapOf<String, String>()
         val lines = stdout.lineSequence().filter(String::isNotEmpty).toList()
-        if (lines.size !in setOf(fields.size, fields.size + nginxFields.size)) invalid()
+        if (supportedSchemas.none { it.size == lines.size }) invalid()
         for (line in lines) {
             if (line.length > 600 || line.any { it.isISOControl() && it != '\t' }) invalid()
             val parts = line.split('\t')
-            if (parts.size != 3 || parts[0] != "MSPF1" || parts[1] !in fields && parts[1] !in nginxFields || result.containsKey(parts[1])) invalid()
+            if (parts.size != 3 || parts[0] != "MSPF1" || parts[1] !in probeFields || result.containsKey(parts[1])) invalid()
             val value = parts[2]
             if (value.length > 512 || !value.matches(Regex("[a-zA-Z0-9.,:_+/-]*"))) invalid()
             result[parts[1]] = value
         }
-        if (result.keys != fields && result.keys != fields + nginxFields || result["protocol"] != "1" || result["complete"] != "1") invalid()
+        if (result.keys !in supportedSchemas || result["protocol"] != "1" || result["complete"] != "1") invalid()
         if (result.keys.containsAll(nginxFields) && (result["nginx_shared"] !in setOf("yes", "no") || result["tcp_19080"] !in setOf("busy", "free"))) invalid()
+        if (result.keys == probeFields) {
+            if (result["nginx_http"] !in setOf("yes", "no")) invalid()
+            for (field in listOf("tcp_80", "tcp_443")) {
+                val owner = result.getValue("${field}_owner")
+                if (!validWebPortOwners(owner) || owner.isNotEmpty() && result[field] != "busy") invalid()
+                if (result["nginx_shared"] == "yes" && result[field] == "busy" && owner != "nginx") invalid()
+            }
+            if (result["nginx_http"] == "yes" && result["tcp_80_owner"] != "nginx") invalid()
+        }
         for (field in listOf("tcp_80", "tcp_443", "tcp_3478", "tcp_5349", "tcp_50010", "udp_3478", "udp_50010")) if (result[field] !in setOf("busy", "free")) invalid()
         if (result["sudo"] !in setOf("root", "noninteractive", "unavailable") || result["ports_known"] !in setOf("yes", "no")) invalid()
         return result

@@ -22,6 +22,40 @@ internal fun jsonObject(raw: String): JsonObject {
     return try { installerJson.parseToJsonElement(raw).jsonObject } catch (_: Exception) { throw InstallFailure("INVALID_RESPONSE") }
 }
 
+private data class WebIngress(
+    val httpsPort: Int = 443,
+    val httpMode: String = "direct",
+    val owner443: String? = null,
+    val nginxProxyPort: Int? = null,
+)
+
+/** Reconstruct the public address only from the checked plan, also when reopening a ticket. */
+private fun parseWebIngress(plan: JsonObject, options: JsonObject, admin: InstallAdminOptions?): WebIngress {
+    val ingress = plan["ingress"]?.jsonObject ?: return WebIngress()
+    require(options["allowSharedNginx"] == JsonPrimitive(true))
+    if (ingress.string("mode") == "nginx") {
+        val port = ingress.getValue("loopbackPort").jsonPrimitive.int
+        require(ingress.keys == setOf("mode", "loopbackPort") && ingress["loopbackPort"] == JsonPrimitive(port))
+        require(port != admin?.httpsPort && (port == 19080 ||
+            (options["allowAlternateHttps"] == JsonPrimitive(true) && port in 19081..19179)))
+        return WebIngress(httpMode = "nginx", owner443 = "Nginx", nginxProxyPort = port)
+    }
+    require(options["allowAlternateHttps"] == JsonPrimitive(true))
+    require(ingress.keys == setOf("mode", "httpsPort", "httpMode", "owner443") && ingress.string("mode") == "separate")
+    val httpMode = ingress.string("httpMode")
+    require(httpMode in setOf("direct", "nginx", "external"))
+    val port = ingress.getValue("httpsPort").jsonPrimitive.int
+    require(ingress["httpsPort"] == JsonPrimitive(port) && port != admin?.httpsPort)
+    val owner = ingress.getValue("owner443").jsonPrimitive.also { require(it.isString) }.content
+    if (port == 443) require(httpMode == "external" && owner.isEmpty()) else require(port in 8443..8542)
+    val tcpPorts = buildJsonArray {
+        add(80); add(port); add(3478); add(5349); add(50010)
+        admin?.let { add(it.httpsPort) }
+    }
+    require(plan.getValue("ports").jsonObject["tcp"] == tcpPorts)
+    return WebIngress(port, httpMode, if (port == 443) null else webPortOwnerLabel(owner))
+}
+
 internal class InstallerBundle(private val files: Map<String, ByteArray>, allowTestProfile: Boolean = false) {
     val manifest: JsonObject
     val trustRootSha256: String get() = sha256(files.getValue("trust-root.pem"))
@@ -65,12 +99,9 @@ internal class InstallerBundle(private val files: Map<String, ByteArray>, allowT
             require(value.string("commit") == release.string("commit"))
             require(value.string("releaseVersion") == release.string("version"))
             val options = value.getValue("options").jsonObject
-            require(options.keys.all { it in setOf("domain", "publicIpv4", "acmeEmail", "smtp", "imageMode", "imageRelease", "admin", "allowSharedNginx") })
-            val nginxProxyPort = value["ingress"]?.jsonObject?.let { ingress ->
-                require(options["allowSharedNginx"]?.jsonPrimitive?.boolean == true)
-                require(ingress.keys == setOf("mode", "loopbackPort") && ingress.string("mode") == "nginx")
-                ingress.getValue("loopbackPort").jsonPrimitive.int.also { require(it == 19080) }
-            }
+            require(options.keys.all { it in setOf("domain", "publicIpv4", "acmeEmail", "smtp", "imageMode", "imageRelease", "admin", "allowSharedNginx", "allowAlternateHttps") })
+            val domain = options.getValue("domain").jsonPrimitive.also { require(it.isString) }.content
+            require(domain == SshInputValidator.normalizeDomain(domain))
             val mode = options.optional("imageMode")?.let { wire -> InstallImageMode.entries.single { it.wire == wire } } ?: InstallImageMode.SOURCE
             val requestedRelease = options.optional("imageRelease") ?: "latest"
             require(validImageRelease(requestedRelease))
@@ -85,8 +116,11 @@ internal class InstallerBundle(private val files: Map<String, ByteArray>, allowT
             }
             val admin = options["admin"]?.jsonObject?.let {
                 require(it.keys == setOf("username", "httpsPort"))
-                InstallAdminOptions(it.string("username"), it.getValue("httpsPort").jsonPrimitive.int).also { admin -> require(admin.isValid()) }
+                InstallAdminOptions(it.string("username"), it.getValue("httpsPort").jsonPrimitive.int).also { admin ->
+                    require(admin.isValid() && it["httpsPort"] == JsonPrimitive(admin.httpsPort))
+                }
             }
+            val ingress = parseWebIngress(value, options, admin)
             val resourceProfile = value.optional("resourceProfile")
             require(resourceProfile == null || resourceProfile in setOf("standard", "compact-test"))
             val docker = value.getValue("docker").jsonObject
@@ -98,12 +132,13 @@ internal class InstallerBundle(private val files: Map<String, ByteArray>, allowT
                 if (installBuildx) add("Buildx")
             }
             return InstallPlan(value.toString(), hash, value.string("releaseVersion"), value.string("commit"),
-                InstallOptions(options.string("domain"), options.string("publicIpv4"), options.string("acmeEmail"), smtp, mode, requestedRelease, admin),
+                InstallOptions(domain, options.string("publicIpv4"), options.string("acmeEmail"), smtp, mode, requestedRelease, admin),
                 value.getValue("platform").jsonObject.string("arch"), !dockerInstalled || missingDockerPlugins.isNotEmpty(),
                 value.getValue("expiresAt").jsonPrimitive.long, value.optional("existingJobId"), value.optional("existingPlanHash"),
                 value["sourceLock"]?.jsonObject?.let { "${it.string("channel")}: ${it.string("ref")}" }, release.string("sourceSha256"), resourceProfile,
                 dockerInstalled && missingDockerPlugins.isNotEmpty(), missingDockerPlugins,
-                imageLock?.string("sha256"), imageLock?.getValue("sizeBytes")?.jsonPrimitive?.long, nginxProxyPort)
+                imageLock?.string("sha256"), imageLock?.getValue("sizeBytes")?.jsonPrimitive?.long, ingress.nginxProxyPort,
+                ingress.httpsPort, ingress.httpMode, ingress.owner443)
         } catch (_: Exception) { throw InstallFailure("PLAN_INVALID") }
     }
     /** Only the selected upstream snapshot varies; executable policy and infrastructure stay signed. */
@@ -183,6 +218,12 @@ internal class InstallerBundles(val current: InstallerBundle, historical: List<I
         return bundle
     }
     fun parse(value: JsonObject, allowHistorical: Boolean): InstallPlan = forPlan(value, allowHistorical).parsePlan(value)
+
+    fun parseRequestedPlan(value: JsonObject, requestedDomain: String): InstallPlan {
+        val plan = parse(value, allowHistorical = value.optional("existingJobId") != null)
+        if (plan.options.domain != SshInputValidator.normalizeDomain(requestedDomain)) throw InstallFailure("PLAN_INVALID")
+        return plan
+    }
 }
 
 internal fun parseInstallerReply(raw: String): JsonObject {

@@ -74,6 +74,78 @@ class InstallerProtocolTest {
         failed("PLAN_INVALID") { bundle.parsePlan(JsonObject(plan + ("commit" to JsonPrimitive("0".repeat(40))))) }
         failed("PLAN_INVALID") { bundle.parsePlan(JsonObject(plan + ("hash" to JsonPrimitive("0".repeat(64))))) }
     }
+    @Test fun installationOriginRequiresCanonicalDomainMatchingTheRequest() {
+        val bundle = bundle()
+        val registry = InstallerBundles(bundle)
+        val plan = validPlan(bundle)
+        assertEquals("https://example.com", registry.parseRequestedPlan(plan, "https://EXAMPLE.COM/").publicOrigin)
+        failed("PLAN_INVALID") { registry.parseRequestedPlan(plan, "another.example.org") }
+        for (domain in listOf("https://example.com", "example.com:8443", "example.com/path", "other@example.com")) {
+            val options = JsonObject(plan.getValue("options").jsonObject + ("domain" to JsonPrimitive(domain)))
+            failed("PLAN_INVALID") { bundle.parsePlan(rehashPlan(JsonObject(plan + ("options" to options)))) }
+        }
+    }
+
+    private fun separatePlan(base: JsonObject, port: Int = 8443, httpMode: String = "direct",
+        owner: String = "caddy", adminPort: Int? = 8081): JsonObject {
+        val options = buildJsonObject {
+            for ((key, value) in base.getValue("options").jsonObject) put(key, value)
+            put("allowAlternateHttps", true); put("allowSharedNginx", true)
+            if (adminPort != null) put("admin", buildJsonObject { put("username", "admin"); put("httpsPort", adminPort) })
+        }
+        val ingress = buildJsonObject {
+            put("mode", "separate"); put("httpsPort", port); put("httpMode", httpMode); put("owner443", owner)
+        }
+        val ports = buildJsonObject { put("tcp", JsonArray(listOfNotNull(80, port, 3478, 5349, 50010, adminPort).map(::JsonPrimitive))) }
+        return rehashPlan(JsonObject(base + mapOf("options" to options, "ingress" to ingress, "ports" to ports)))
+    }
+
+    @Test fun separateWebPortAndOwnerSurviveTicketRecoveryInBothImageModes() {
+        val bundle = bundle()
+        for (base in listOf(validPlan(bundle), prebuiltPlan(bundle))) {
+            for (mode in listOf("direct", "nginx", "external")) {
+                val plan = bundle.parsePlan(separatePlan(base, httpMode = mode, owner = "docker:gateway-1"))
+                assertEquals("https://example.com:8443", plan.publicOrigin)
+                assertEquals("https://example.com:8081", plan.options.admin?.url(plan.options.domain))
+                assertEquals(8443, plan.httpsPort)
+                assertEquals(mode, plan.httpMode)
+                assertNull(plan.nginxProxyPort)
+                assertEquals("Docker · gateway-1", plan.owner443)
+                assertEquals(plan, bundle.parsePlan(jsonObject(plan.json)))
+            }
+        }
+        val last = bundle.parsePlan(separatePlan(validPlan(bundle), port = 8542, owner = "", adminPort = null))
+        assertEquals("https://example.com:8542", last.publicOrigin)
+        assertEquals("служба не определена", last.owner443)
+        val external = bundle.parsePlan(separatePlan(validPlan(bundle), port = 443, httpMode = "external", owner = ""))
+        assertEquals("https://example.com", external.publicOrigin)
+        assertNull(external.owner443)
+    }
+
+    @Test fun separateWebPortRejectsInconsistentOrUntrustedIngressEvenWithRecomputedHash() {
+        val bundle = bundle()
+        val base = validPlan(bundle)
+        val plan = separatePlan(base)
+        fun invalid(value: JsonObject) = failed("PLAN_INVALID") { bundle.parsePlan(rehashPlan(value)) }
+        for (port in listOf(443, 8442, 8543, 50010)) invalid(separatePlan(base, port = port, owner = ""))
+        invalid(separatePlan(base, port = 443, httpMode = "external"))
+        invalid(separatePlan(base, adminPort = 8443))
+        invalid(separatePlan(base, owner = "caddy\nprivate"))
+        invalid(separatePlan(base, httpMode = "other"))
+        val ingress = plan.getValue("ingress").jsonObject
+        for ((key, value) in mapOf("mode" to JsonPrimitive("other"), "httpsPort" to JsonPrimitive("8443"),
+            "owner443" to JsonNull, "loopbackPort" to JsonPrimitive(19080))) {
+            invalid(JsonObject(plan + ("ingress" to JsonObject(ingress + (key to value)))))
+        }
+        val options = plan.getValue("options").jsonObject
+        for (key in listOf("allowSharedNginx", "allowAlternateHttps")) {
+            invalid(JsonObject(plan + ("options" to JsonObject(options - key))))
+            invalid(JsonObject(plan + ("options" to JsonObject(options + (key to JsonPrimitive("true"))))))
+        }
+        invalid(JsonObject(plan - "ports"))
+        invalid(JsonObject(plan + ("ports" to separatePlan(base, port = 8444).getValue("ports"))))
+        invalid(JsonObject(plan + ("ports" to separatePlan(base, adminPort = null).getValue("ports"))))
+    }
     @Test fun emailFreeAndLegacyPlansRetainTheirOriginalHashWhenReopened() {
         val bundle = bundle()
         for (email in listOf("", "owner@example.com")) {
@@ -253,6 +325,38 @@ class InstallerProtocolTest {
     }
     @Test fun archivedBuild45TicketStillAcceptsItsFrozenExactRelease() = assertArchivedExactRelease("0.6.1-build45")
     @Test fun archivedBuild46TicketStillAcceptsItsFrozenExactRelease() = assertArchivedExactRelease("0.6.1-build46")
+
+    @Test fun alternateLoopbackIsInternalAndMustMatchTheNewPolicy() {
+        val bundle = bundle()
+        val base = separatePlan(validPlan(bundle), adminPort = 19081)
+        fun shared(port: Int) = rehashPlan(JsonObject(base + mapOf(
+            "ingress" to buildJsonObject { put("mode", "nginx"); put("loopbackPort", port) },
+            "ports" to separatePlan(base, port = 443, adminPort = 19081).getValue("ports")
+        )))
+        val plan = bundle.parsePlan(shared(19082))
+        assertEquals(19082, plan.nginxProxyPort)
+        assertEquals("https://example.com", plan.publicOrigin)
+        for (port in listOf(19079, 19081, 19180)) failed("PLAN_INVALID") { bundle.parsePlan(shared(port)) }
+    }
+
+    @Test fun archivedNginxAndDirectTicketsKeepStandardHttps() {
+        val previous = InstallerBundle(InstallerBundle.names.associateWith { File("../../installer/legacy/0.6.23/$it").readBytes() })
+        val registry = InstallerBundles(bundle(), listOf(previous))
+        val original = prebuiltPlan(previous)
+        val direct = registry.parse(original, allowHistorical = true)
+        assertEquals("https://example.com", direct.publicOrigin)
+        assertNull(direct.owner443)
+        val options = JsonObject(original.getValue("options").jsonObject + ("allowSharedNginx" to JsonPrimitive(true)))
+        val ingress = buildJsonObject { put("mode", "nginx"); put("loopbackPort", 19080) }
+        val saved = rehashPlan(JsonObject(original + mapOf("options" to options, "ingress" to ingress)))
+        val shared = registry.parse(saved, allowHistorical = true)
+        assertEquals(19080, shared.nginxProxyPort)
+        assertEquals("https://example.com", shared.publicOrigin)
+        assertEquals("nginx", shared.httpMode)
+        assertEquals("Nginx", shared.owner443)
+        assertSame(previous, registry.forPlan(saved, allowHistorical = true))
+        failed("PLAN_INVALID") { registry.parse(saved, allowHistorical = false) }
+    }
 
     private fun assertArchivedExactRelease(folder: String) {
         val previous = InstallerBundle(InstallerBundle.names.associateWith { File("../../installer/legacy/$folder/$it").readBytes() })

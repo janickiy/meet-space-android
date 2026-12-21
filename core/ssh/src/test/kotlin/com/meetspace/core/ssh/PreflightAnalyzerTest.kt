@@ -18,23 +18,61 @@ class PreflightAnalyzerTest {
         assertEquals(PreflightLevel.UNKNOWN, result.check("firewall").level)
         assertFalse(result.hasBlockers)
     }
-    @Test fun occupiedMediaHttpsAndRelayPortsBlockFuturePlanButPort80IsAdvisory() {
+    @Test fun oldReportsWarnOnWebPortsAndStillBlockMediaAndRelayConflicts() {
         val result = report(mapOf("tcp_443" to "busy", "tcp_80" to "busy", "udp_50010" to "busy", "udp_relay_busy" to "2"))
         assertTrue(result.hasBlockers)
-        for (id in listOf("port-tcp_443", "port-udp_50010", "port-udp-relay")) assertEquals(PreflightLevel.BLOCKED, result.check(id).level)
+        for (id in listOf("port-udp_50010", "port-udp-relay")) assertEquals(PreflightLevel.BLOCKED, result.check(id).level)
+        assertEquals(PreflightLevel.WARN, result.check("port-tcp_443").level)
+        assertTrue(result.check("port-tcp_443").detail.contains("служба не определена"))
         assertEquals(PreflightLevel.WARN, result.check("port-tcp_80").level)
+    }
+    private val web = mapOf("nginx_shared" to "no", "tcp_19080" to "busy", "nginx_http" to "no",
+        "tcp_80_owner" to "", "tcp_443" to "busy", "tcp_443_owner" to "caddy")
+
+    @Test fun foreignHttpsListenerIsIdentifiedWithoutBlockingThePlan() {
+        for ((owner, expected) in mapOf("caddy" to "caddy", "docker:edge-1" to "Docker · edge-1",
+                "apache2,haproxy" to "apache2, haproxy", "" to "служба не определена")) {
+            val result = report(web + ("tcp_443_owner" to owner))
+            val check = result.check("port-tcp_443")
+            assertFalse(result.hasBlockers)
+            assertEquals(PreflightLevel.WARN, check.level)
+            assertTrue(check.detail.contains(expected))
+            assertTrue(check.detail.contains("отдельный HTTPS-порт"))
+        }
+    }
+
+    @Test fun nginxOnHttpAndForeignHttpsDoesNotRequireTheSharedLoopbackPort() {
+        val result = report(web + mapOf("nginx_http" to "yes", "tcp_80" to "busy", "tcp_80_owner" to "nginx"))
+        assertFalse(result.hasBlockers)
+        assertTrue(result.check("port-tcp_80").detail.contains("Nginx"))
+        assertTrue(result.check("port-tcp_443").detail.contains("caddy"))
+        assertTrue(result.checks.none { it.id == "port-tcp_19080" })
+    }
+
+    @Test fun ownerFieldsAreStrictlyBoundedAndMustMatchBusyPorts() {
+        for (owner in listOf("docker:", "name,another,", "ssh:docker", "a,b,c,d,e", "/bin/service", "a".repeat(64), "a\u001b[0m")) {
+            assertThrows(IllegalArgumentException::class.java) { webPortOwnerLabel(owner) }
+            assertThrows(SshFailure::class.java) { report(web + ("tcp_443_owner" to owner)) }
+        }
+        assertThrows(SshFailure::class.java) { report(web - "tcp_80_owner") }
+        assertThrows(SshFailure::class.java) { report(web + ("tcp_443" to "free")) }
+        assertThrows(SshFailure::class.java) { report(web + ("nginx_shared" to "yes")) }
+        assertThrows(SshFailure::class.java) { report(web + ("nginx_http" to "yes")) }
     }
     @Test fun missingSsNeverClaimsFreePorts() {
         val result = report(mapOf("ports_known" to "no"))
         assertTrue(result.checks.filter { it.id.startsWith("port-") }.all { it.level == PreflightLevel.UNKNOWN })
     }
-    @Test fun existingNginxMakesPublicPortsShareableButItsLoopbackPortMustBeFree() {
+    @Test fun sharedNginxCanSelectAnotherLoopbackPortWhenTheDefaultIsBusy() {
         val nginx = mapOf("tcp_80" to "busy", "tcp_443" to "busy", "nginx_shared" to "yes", "tcp_19080" to "free")
         val available = report(nginx)
         assertFalse(available.hasBlockers)
         assertEquals(PreflightLevel.WARN, available.check("port-tcp_443").level)
         assertEquals(PreflightLevel.PASS, available.check("port-tcp_19080").level)
-        assertTrue(report(nginx + ("tcp_19080" to "busy")).hasBlockers)
+        val alternate = report(nginx + ("tcp_19080" to "busy"))
+        assertFalse(alternate.hasBlockers)
+        assertEquals(PreflightLevel.WARN, alternate.check("port-tcp_19080").level)
+        assertTrue(alternate.check("port-tcp_19080").detail.contains("другой внутренний порт"))
     }
     @Test fun lowResourcesAreExplicitEstimatesAndNotUnsupportedPlatform() {
         val result = report(mapOf("cpu" to "1", "ram_kib" to "2097152", "disk_kib" to "12582912"))

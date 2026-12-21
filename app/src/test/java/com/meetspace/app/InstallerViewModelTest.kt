@@ -38,6 +38,15 @@ class InstallerViewModelTest {
         assertEquals(InstallScreen.PLAN, model.state.value.screen)
         model.detach()
     }
+    @Test fun portSelectionCannotChangeConfirmedDomain() = runTest(dispatcher) {
+        val repo = Fake().apply { substitutedDomain = "other.example.com" }
+        val model = setupModel(repo)
+        runCurrent()
+        assertEquals("PLAN_INVALID", model.state.value.errorCode)
+        assertNull(model.state.value.plan)
+        assertEquals(0, repo.applyCount)
+        model.detach()
+    }
     @Test fun noApplyWithoutEachConsent() = runTest(dispatcher) {
         val repo=Fake();val model=setupModel(repo);runCurrent()
         model.apply(false, true, true, adminPassword = adminPassword)
@@ -632,6 +641,7 @@ class InstallerViewModelTest {
     }
 
     private inner class Fake : SshInstallerRepository {
+        var substitutedDomain: String? = null
         var saved:InstallTicket?=null;var applyCount=0;var statusCalls=0;var loseApply=false;var missing=false;var expired=false;var lastControl:String?=null;var remoteState="running"
         var statusGate:CompletableDeferred<Unit>?=null;var applyGate:CompletableDeferred<Unit>?=null;var ignoreStatusCancellation=false;var planFailure:String?=null
         var planException:Exception?=null
@@ -649,6 +659,7 @@ class InstallerViewModelTest {
             try {
                 planGate?.let { gate -> if(ignorePlanCancellation)withContext(NonCancellable) { gate.await() } else gate.await() }
                 planException?.let { throw it }
+                substitutedDomain?.let { return plan.copy(options = options.copy(domain = it), httpsPort = 8443) }
                 planFailure?.let { throw InstallFailure(it) };return if(expired)plan.copy(expiresAt=0,options=options) else plan.copy(options=options)
             } finally { destroy(credentials) }
         }

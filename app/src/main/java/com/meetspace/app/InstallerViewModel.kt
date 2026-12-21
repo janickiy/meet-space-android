@@ -234,7 +234,8 @@ class InstallerViewModel(private val repository: SshInstallerRepository) : ViewM
     private suspend fun requestPlan(endpoint: SshEndpoint, options: InstallOptions): InstallPlan {
         val requested = options.copy(admin = options.admin ?: InstallAdminOptions())
         val plan = withAccess { repository.plan(endpoint, it, requested, expectedHostKey) }
-        if (plan.existingJobId == null && plan.options.admin != requested.admin) throw InstallFailure("PLAN_INVALID")
+        if (plan.options.domain != requested.domain ||
+            (plan.existingJobId == null && plan.options.admin != requested.admin)) throw InstallFailure("PLAN_INVALID")
         return plan
     }
     /** The same saved job ID is reused after an ambiguous SSH response. Never auto-apply. */
@@ -428,6 +429,10 @@ fun installErrorMessage(code: String): String = when (code) {
     "DISK_SPACE" -> "Недостаточно места: для компактной установки нужно минимум 18 ГиБ свободного диска (около 20 ГБ); рекомендуется 30 ГиБ. Освободите место или увеличьте диск VPS."
     "DNS_FAILED", "DNS_MISMATCH", "PUBLIC_DOMAIN_REQUIRED" -> "Проверьте DNS: домен должен указывать только на публичный IPv4 этого VPS, без CDN и AAAA-записи."
     "PORT_OCCUPIED" -> "Необходимый порт занят. Проверьте службы и порты на сервере."
+    "HTTPS_PORT_UNAVAILABLE" -> "Нет свободного HTTPS-порта для MeetSpace в диапазоне 8443–8542. Освободите один из этих портов и повторите проверку."
+    "NGINX_PORT_UNAVAILABLE" -> "Все внутренние порты для связи с Nginx в диапазоне 19080–19179 заняты. Проверьте конфигурацию сервера."
+    "PORT_CHECK_UNAVAILABLE" -> "Не удалось определить занятые порты на сервере. Проверьте доступность команды ss и повторите проверку."
+    "EXTERNAL_ACME_ROUTE" -> "Служба на порту 80 не отдаёт файл проверки домена. Настройте выдачу /.well-known/acme-challenge/ из /var/lib/meetspace-acme/<домен>/.well-known/acme-challenge/ и продолжите установку."
     "NGINX_DOMAIN_OCCUPIED" -> "Для выбранного домена уже есть конфигурация Nginx. Проверьте её или укажите свободное имя."
     "NGINX_SHARED_UNAVAILABLE", "NGINX_RELOAD_FAILED" -> "Не удалось применить конфигурацию сайта в действующем Nginx. Проверьте состояние службы и конфигурацию."
     "NGINX_ACME_ROUTE" -> "Nginx не отдаёт файл проверки Let's Encrypt по HTTP для выбранного домена. Проверьте конфигурацию сайта и доступность TCP 80."
@@ -447,6 +452,6 @@ fun installErrorMessage(code: String): String = when (code) {
     "PREBUILT_DOWNLOAD_FAILED" -> "Не удалось получить пакет готовых образов из GitHub. Проверьте доступ VPS к GitHub и повторите попытку."
     "IMAGE_LOAD_FAILED" -> "Docker не смог загрузить проверенные образы. Проверьте свободное место и состояние Docker, затем продолжите установку."
     "SOURCE_INCOMPATIBLE", "UNPINNED_BASE_IMAGE" -> "Новая версия бэкенда несовместима с этим установщиком. Обновите Android-приложение; старая версия автоматически не устанавливается."
-    "ACME_FAILED", "HTTPS_READINESS" -> "Не удалось подтвердить HTTPS. Проверьте DNS и доступность портов 80/443, затем подключитесь и продолжите установку."
+    "ACME_FAILED", "HTTPS_READINESS" -> "Не удалось подтвердить HTTPS. Проверьте DNS, доступность TCP 80 и HTTPS-порта из плана, затем подключитесь и продолжите установку."
     else -> "Установка требует внимания ($code). Подключитесь снова и проверьте состояние. Данные автоматически не удаляются."
 }

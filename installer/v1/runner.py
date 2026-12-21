@@ -41,6 +41,10 @@ APP_SERVICES = ("api", "media-worker", "record-worker", "product-worker", "front
 PORTS = {"tcp": [80, 443, 3478, 5349, 50010], "udp": [3478, 50010] + list(range(49160, 49260))}
 NGINX_SITE_DIRECTORY = pathlib.Path("/etc/nginx/sites-enabled")
 NGINX_LOOPBACK_PORT = 19080
+NGINX_LOOPBACK_PORTS = range(NGINX_LOOPBACK_PORT, NGINX_LOOPBACK_PORT + 100)
+ALTERNATE_HTTPS_PORTS = range(8443, 8543)
+SERVICE_NAME = r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,62}"
+SHARED_NGINX = {"mode": "nginx", "loopbackPort": NGINX_LOOPBACK_PORT}
 SOURCE_POLICY = "github-default-branch-v1"
 PREBUILT_POLICY = "github-prebuilt-v1"
 PREBUILT_SERVICES = (*APP_SERVICES, "postgres", "redis", "rabbitmq", "coturn", "prometheus")
@@ -352,8 +356,7 @@ def manifest_for_plan(recipe, plan):
     if plan.get("hash") != digest(canonical(contents)):
         fail("PLAN_CHANGED")
     plan_resource_profile(plan)
-    if "ingress" in plan and plan["ingress"] != {"mode": "nginx", "loopbackPort": NGINX_LOOPBACK_PORT}:
-        fail("PLAN_CHANGED")
+    validate_ingress(plan)
     if "sourceLock" in plan:
         if plan.get("recipeSha256") != digest(canonical(recipe)):
             fail("PLAN_CHANGED")
@@ -385,6 +388,10 @@ def plan_latest(options, recipe):
         if image_mode(options) != image_mode(previous["options"]):
             fail("EXISTING_INSTALLATION")
         profile = plan_resource_profile(previous)
+        if options["domain"] != previous["options"]["domain"]:
+            fail("EXISTING_INSTALLATION")
+        # A recovered public URL and its port exclusions belong to the confirmed job.
+        options = previous["options"]
     else:
         if image_mode(options) == "images":
             lock, images = resolve_prebuilt(recipe, platform_facts()["arch"], options.get("imageRelease", "latest"))
@@ -781,7 +788,7 @@ def plan_resource_profile(plan):
 
 def validate_options(options, manifest):
     if (not isinstance(options, dict) or not {"domain", "publicIpv4"}.issubset(options)
-            or set(options) - {"domain", "publicIpv4", "acmeEmail", "smtp", "admin", "imageMode", "imageRelease", "allowSharedNginx"}):
+            or set(options) - {"domain", "publicIpv4", "acmeEmail", "smtp", "admin", "imageMode", "imageRelease", "allowSharedNginx", "allowAlternateHttps"}):
         fail("INVALID_REQUEST")
     domain = options["domain"]
     if not isinstance(domain, str) or len(domain) > 253 or domain != domain.lower() or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", domain):
@@ -804,10 +811,13 @@ def validate_options(options, manifest):
     if not isinstance(email, str) or (email and (len(email) > 254 or not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}", email))):
         fail("INVALID_EMAIL")
     normalized = {"domain": domain, "publicIpv4": str(ip), "acmeEmail": email}
-    if "allowSharedNginx" in options:
-        if type(options["allowSharedNginx"]) is not bool:
-            fail("INVALID_REQUEST")
-        normalized["allowSharedNginx"] = options["allowSharedNginx"]
+    for flag in ("allowSharedNginx", "allowAlternateHttps"):
+        if flag in options:
+            if type(options[flag]) is not bool:
+                fail("INVALID_REQUEST")
+            normalized[flag] = options[flag]
+    if options.get("allowAlternateHttps") and not options.get("allowSharedNginx"):
+        fail("INVALID_REQUEST")
     mode = image_mode(options)
     if "imageMode" in options:
         normalized["imageMode"] = mode
@@ -844,8 +854,44 @@ def validate_admin_password(password):
     return password
 
 
-def planned_ports(options):
-    return dict(tcp=PORTS["tcp"] + ([options["admin"]["httpsPort"]] if "admin" in options else []), udp=PORTS["udp"])
+def planned_ports(options, ingress=None):
+    https = (ingress or {}).get("httpsPort", 443)
+    ports = [https if port == 443 else port for port in PORTS["tcp"]]
+    if "admin" in options:
+        ports.append(options["admin"]["httpsPort"])
+    return dict(tcp=ports, udp=PORTS["udp"])
+
+
+def validate_ingress(plan):
+    if "ingress" not in plan:
+        return
+    ingress = plan["ingress"]
+    options = plan.get("options", {})
+    if not isinstance(options, dict) or options.get("allowSharedNginx") is not True:
+        fail("PLAN_CHANGED")
+    if isinstance(ingress, dict) and ingress.get("mode") == "nginx":
+        port = ingress.get("loopbackPort")
+        allowed = NGINX_LOOPBACK_PORTS if options.get("allowAlternateHttps") is True else (NGINX_LOOPBACK_PORT,)
+        if (set(ingress) != {"mode", "loopbackPort"} or type(port) is not int or port not in allowed
+                or port == options.get("admin", {}).get("httpsPort")):
+            fail("PLAN_CHANGED")
+        return
+    if (options.get("allowAlternateHttps") is not True or not isinstance(ingress, dict)
+            or set(ingress) != {"mode", "httpsPort", "httpMode", "owner443"} or ingress["mode"] != "separate"
+            or ingress["httpMode"] not in ("direct", "nginx", "external")):
+        fail("PLAN_CHANGED")
+    port, owners = ingress["httpsPort"], ingress["owner443"]
+    if "admin" in options:
+        validate_admin(options["admin"])
+    standard = port == 443 and ingress["httpMode"] == "external" and owners == ""
+    if (type(port) is not int or not (standard or port in ALTERNATE_HTTPS_PORTS)
+            or port == options.get("admin", {}).get("httpsPort")
+            or not isinstance(owners, str) or not isinstance(plan.get("ports"), dict)
+            or plan["ports"].get("tcp") != planned_ports(options, ingress)["tcp"]):
+        fail("PLAN_CHANGED")
+    names = owners.split(",") if owners else []
+    if len(names) > 4 or any(not re.fullmatch(r"(?:docker:)?" + SERVICE_NAME, name) for name in names):
+        fail("PLAN_CHANGED")
 
 
 def validate_smtp(options):
@@ -1098,30 +1144,79 @@ def check_nginx_domain(options, *, installed=False):
         fail("NGINX_SHARED_UNAVAILABLE")
 
 
-def check_nginx_listeners():
+def tcp_listeners():
+    """Only keep bounded service names. Unattributed sockets still reserve their port."""
     rows = run(["ss", "-H", "-ltnp"], capture=True, code="PORT_CHECK_UNAVAILABLE")
-    public = []
+    listeners = {}
     for row in rows.decode("ascii", "replace").splitlines():
         parts = row.split(maxsplit=5)
-        if len(parts) < 5:
+        if len(parts) < 5 or not parts[3].rsplit(":", 1)[-1].isdigit():
             fail("PORT_CHECK_UNAVAILABLE")
-        if parts[3].rsplit(":", 1)[-1] in ("80", "443"):
-            public.append(re.findall(r'\("([^"]+)",pid=\d+', parts[5]) if len(parts) > 5 else [])
+        port = int(parts[3].rsplit(":", 1)[-1])
+        names = re.findall(r'\("([^"]+)",pid=\d+', parts[5]) if len(parts) > 5 else []
+        listeners.setdefault(port, set()).update(name if re.fullmatch(SERVICE_NAME, name) else "" for name in names or [""])
+    # A Docker NAT publication can exist without a docker-proxy listener in ss.
+    if shutil.which("docker") and pathlib.Path("/var/run/docker.sock").exists():
+        rows = run(["docker", "ps", "--format", "{{.Names}} {{.Ports}}"], capture=True, code="DOCKER_UNAVAILABLE")
+        for row in rows.decode("ascii", "replace").splitlines():
+            name, _, mappings = row.partition(" ")
+            for match in re.finditer(r":(\d+)(?:-(\d+))?->\d+(?:-\d+)?/tcp\b", mappings):
+                first, last = int(match[1]), int(match[2] or match[1])
+                for port in range(first, last + 1):
+                    owners = listeners.setdefault(port, set())
+                    owners.discard("docker-proxy")
+                    owners.add("docker:" + name if re.fullmatch(SERVICE_NAME, name) else "docker-proxy")
+    return listeners
+
+
+def check_nginx_listeners(http_only=False):
+    listeners = tcp_listeners()
+    public = [listeners[p] for p in ((80,) if http_only else (80, 443)) if p in listeners]
     if not public:
         return False
-    if any(not names or set(names) != {"nginx"} for names in public):
+    if any(owners != {"nginx"} for owners in public):
         fail("PORT_OCCUPIED")
     run(["systemctl", "is-active", "--quiet", "nginx"], code="NGINX_SHARED_UNAVAILABLE")
     return True
 
 
 def detect_ingress(options):
-    if not check_nginx_listeners():
+    listeners = tcp_listeners()
+    if 80 not in listeners and 443 not in listeners:
         return None
-    check_nginx_domain(options)
-    if options.get("admin", {}).get("httpsPort") == NGINX_LOOPBACK_PORT:
-        fail("INVALID_ADMIN")
-    return {"mode": "nginx", "loopbackPort": NGINX_LOOPBACK_PORT}
+    allow_separate = options.get("allowAlternateHttps", False)
+    admin = options.get("admin", {}).get("httpsPort")
+    nginx_http = listeners.get(80) == {"nginx"}
+    nginx_only = all(listeners[p] == {"nginx"} for p in (80, 443) if p in listeners)
+    if nginx_only or (nginx_http and allow_separate):
+        try:
+            run(["systemctl", "is-active", "--quiet", "nginx"], code="NGINX_SHARED_UNAVAILABLE")
+            check_nginx_domain(options)
+        except InstallError as error:
+            if not allow_separate or error.code != "NGINX_SHARED_UNAVAILABLE":
+                raise
+            nginx_http = False
+        else:
+            if nginx_only:
+                if allow_separate:
+                    loopback = next((p for p in NGINX_LOOPBACK_PORTS if p not in listeners and p != admin), None)
+                    if loopback is None:
+                        fail("NGINX_PORT_UNAVAILABLE")
+                    return dict(SHARED_NGINX, loopbackPort=loopback)
+                if admin == NGINX_LOOPBACK_PORT:
+                    fail("INVALID_ADMIN")
+                return dict(SHARED_NGINX)
+    if not allow_separate:
+        fail("PORT_OCCUPIED")
+    # HTTP-01 always uses public TCP 80, independently of the HTTPS listener.
+    http_mode = "direct" if 80 not in listeners else "nginx" if nginx_http else "external"
+    https = 443
+    if 443 in listeners:
+        https = next((p for p in ALTERNATE_HTTPS_PORTS if p not in listeners and p != admin), None)
+        if https is None:
+            fail("HTTPS_PORT_UNAVAILABLE")
+    return {"mode": "separate", "httpMode": http_mode, "httpsPort": https,
+            "owner443": ",".join(sorted(listeners.get(443, set()) - {""})[:4])}
 
 
 def reload_host_nginx():
@@ -1132,17 +1227,23 @@ def reload_host_nginx():
 def check_ports(options=None, ingress=None):
     if not shutil.which("ss"):
         fail("PORT_CHECK_UNAVAILABLE")
-    for protocol, ports in planned_ports(options or {}).items():
-        if protocol == "tcp" and ingress:
-            ports = [port for port in ports if port not in (80, 443)] + [ingress["loopbackPort"]]
-        output = run(["ss", "-H", "-ln" + ("t" if protocol == "tcp" else "u")], capture=True, code="PORT_CHECK_UNAVAILABLE")
-        for line in output.decode("ascii", "replace").splitlines():
-            parts = line.split()
-            if len(parts) < 5:
-                fail("PORT_CHECK_UNAVAILABLE")
-            port = parts[3].rsplit(":", 1)[-1]
-            if port.isdigit() and int(port) in ports:
-                fail("PORT_OCCUPIED")
+    ports = planned_ports(options or {}, ingress)
+    required = set(ports["tcp"])
+    if ingress and ingress["mode"] == "nginx":
+        required.difference_update((80, 443))
+        required.add(ingress["loopbackPort"])
+    elif ingress and ingress["httpMode"] != "direct":
+        required.remove(80)
+    if required.intersection(tcp_listeners()):
+        fail("PORT_OCCUPIED")
+    output = run(["ss", "-H", "-lnu"], capture=True, code="PORT_CHECK_UNAVAILABLE")
+    for line in output.decode("ascii", "replace").splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            fail("PORT_CHECK_UNAVAILABLE")
+        port = parts[3].rsplit(":", 1)[-1]
+        if port.isdigit() and int(port) in ports["udp"]:
+            fail("PORT_OCCUPIED")
 
 
 def docker_facts(*, building=True):
@@ -1250,11 +1351,17 @@ def create_plan(options, manifest, *, issued_at=None, source_lock=None, image_lo
             "existingPlanHash": previous["hash"] if marker else None,
             "issuedAt": created, "expiresAt": created + 900,
             "actions": [*docker_actions(docker), "fetch-verified-source", "build-and-pin-images", "generate-secrets", "private-volumes", "backup-and-migrate", "acme-https-wss", "authenticated-turn", "readiness"],
-            "ports": {"tcp": planned_ports(options)["tcp"], "udp": ["3478", "50010", "49160-49259"]},
+            "ports": {"tcp": planned_ports(options, ingress)["tcp"], "udp": ["3478", "50010", "49160-49259"]},
             "warnings": ["source-build-not-hermetic", "docker-firewall-bypass", "external-ports-must-be-open", "no-automatic-data-rollback", "local-backup-not-offsite", "no-upstream-release-tag", "turn-restarts-on-certificate-renewal"]}
     if ingress:
         plan["ingress"] = ingress
-        plan["actions"].insert(plan["actions"].index("acme-https-wss"), "add-nginx-virtual-host-and-reload")
+        if ingress["mode"] == "nginx" or ingress.get("httpMode") == "nginx":
+            plan["actions"].insert(plan["actions"].index("acme-https-wss"), "add-nginx-virtual-host-and-reload")
+        if ingress.get("httpMode") == "external":
+            plan["warnings"].append("external-http-challenge-route-required")
+        if ingress.get("httpsPort", 443) != 443:
+            plan["warnings"].append("alternate-https-port")
+        validate_ingress(plan)
     if "admin" in options:
         plan["actions"].insert(-1, "bootstrap-admin")
         plan["warnings"].append("admin-firewall-access")
@@ -1629,8 +1736,22 @@ class Worker:
         return getattr(self, "plan", {}).get("ingress", {}).get("mode") == "nginx"
 
     @property
-    def challenge_directory(self):
+    def https_port(self):
+        return getattr(self, "plan", {}).get("ingress", {}).get("httpsPort", 443)
+
+    @property
+    def public_origin(self):
+        return "https://" + self.options["domain"] + ("" if self.https_port == 443 else ":" + str(self.https_port))
+
+    @property
+    def http_mode(self):
         if self.shared_nginx:
+            return "nginx"
+        return getattr(self, "plan", {}).get("ingress", {}).get("httpMode", "direct")
+
+    @property
+    def challenge_directory(self):
+        if self.http_mode != "direct":
             return pathlib.Path("/var/lib/meetspace-acme") / self.options["domain"]
         return ROOT / "challenge"
 
@@ -1894,7 +2015,7 @@ class Worker:
             values.update({"PROVIDER_TOKEN_ENCRYPTION_KEY": base64.b64encode(secrets.token_bytes(32)).decode(),
                 "BUILD_VERSION": self.manifest["version"], "POSTGRES_USER": "meetspace", "POSTGRES_DB": "meetspace", "RABBIT_MQ_USER": "meetspace",
                 "MINIO_ROOT_USER": "ms" + secrets.token_hex(10), "MINIO_ROOT_PASSWORD": secrets.token_hex(32),
-                "PUBLIC_FRONTEND_URL": "https://" + domain, "MINIO_PUBLIC_ENDPOINT": "https://" + domain, "WS_ALLOWED_ORIGINS": "https://" + domain,
+                "PUBLIC_FRONTEND_URL": self.public_origin, "MINIO_PUBLIC_ENDPOINT": self.public_origin, "WS_ALLOWED_ORIGINS": self.public_origin,
                 "HTTP_TRUSTED_PROXIES": subnet, "MEDIA_NAT_IPS": public_ip, "TURN_PUBLIC_IP": public_ip, "TURN_REALM": domain,
                 "TURN_URLS": "turn:" + domain + ":3478?transport=udp,turn:" + domain + ":3478?transport=tcp,turns:" + domain + ":5349?transport=tcp",
                 "RECORDER_STORAGE_DIR": str(ROOT / "recordings"), "TLS_CERT_DIR": str(ROOT / "tls"), "TURN_TLS_CERT_DIR": str(ROOT / "tls"),
@@ -1907,7 +2028,8 @@ class Worker:
         values = self.environment()
         if any(values.get(key) != value for key, value in {**self.compact_environment(), **self.admin_environment(), **proxy_gateway}.items()):
             fail("CONFIG_CHANGED")
-        if values.get("PUBLIC_FRONTEND_URL") != "https://" + self.options["domain"] or values.get("HTTP_TRUSTED_PROXIES") != subnet:
+        if (any(values.get(key) != self.public_origin for key in ("PUBLIC_FRONTEND_URL", "MINIO_PUBLIC_ENDPOINT", "WS_ALLOWED_ORIGINS"))
+                or values.get("HTTP_TRUSTED_PROXIES") != subnet):
             fail("CONFIG_CHANGED")
         try:
             if len(base64.b64decode(values.get("PROVIDER_TOKEN_ENCRYPTION_KEY", ""), validate=True)) != 32:
@@ -1930,7 +2052,12 @@ class Worker:
         self.compose("config", "--quiet")
 
     def write_nginx(self, tls):
-        challenge = "server { listen 80; server_name " + self.options["domain"] + "; access_log off; location /.well-known/acme-challenge/ { root /var/www/certbot; } location / { " + ("return 308 https://$host$request_uri;" if tls else "return 404;") + " } }\n"
+        challenge = ""
+        if self.http_mode == "direct":
+            response = "return 308 " + self.public_origin + "$request_uri;" if tls else "return 404;"
+            challenge = ("server { listen 80; server_name " + self.options["domain"]
+                         + "; access_log off; location /.well-known/acme-challenge/ { root /var/www/certbot; } location / { "
+                         + response + " } }\n")
         if tls:
             listener = '''listen 443 ssl;
  ssl_certificate /run/certs/fullchain.pem; ssl_certificate_key /run/certs/privkey.pem;
@@ -1938,7 +2065,6 @@ class Worker:
             if self.shared_nginx:
                 gateway = str(ipaddress.IPv4Address(self.environment()["MEETSPACE_PROXY_GATEWAY"]))
                 listener = "listen 8080; set_real_ip_from " + gateway + "; real_ip_header X-Forwarded-For;"
-                challenge = ""
             challenge += '''map $http_upgrade $connection_upgrade { default upgrade; '' close; }
 server {
  LISTENER
@@ -1967,7 +2093,7 @@ server {
     def host_nginx_config(self, tls):
         domain = self.options["domain"]
         root = str(self.challenge_directory)
-        response = "return 308 https://" + domain + "$request_uri;" if tls else "return 404;"
+        response = "return 308 " + self.public_origin + "$request_uri;" if tls else "return 404;"
         config = f"""server {{
     listen 80;
     server_name {domain};
@@ -1976,7 +2102,7 @@ server {
     location / {{ {response} }}
 }}
 """
-        if tls:
+        if tls and self.shared_nginx:
             port = self.plan["ingress"]["loopbackPort"]
             config += f"""map $http_upgrade $meetspace_connection_upgrade {{ default upgrade; '' close; }}
 server {{
@@ -2051,7 +2177,7 @@ server {{
                     connection.close()
                 if attempt < 9:
                     time.sleep(1)
-            fail("NGINX_ACME_ROUTE")
+            fail("EXTERNAL_ACME_ROUTE" if self.http_mode == "external" else "NGINX_ACME_ROUTE")
         finally:
             test.unlink(missing_ok=True)
 
@@ -2077,11 +2203,13 @@ server {{
         services["frontend"] = {"image": images["frontend"], "restart": "unless-stopped", "networks": private, "mem_limit": "128m",
             "environment": {key: values[key] for key in ("APP_ENV", "PUBLIC_FRONTEND_URL", "MINIO_PUBLIC_ENDPOINT")},
             "labels": common["labels"], "logging": common["logging"]}
-        services["proxy"] = {"image": images["proxy"], "entrypoint": ["nginx", "-g", "daemon off;"], "restart": "unless-stopped", "networks": private, "mem_limit": "128m", "ports": ["80:80", "443:443"],
+        if self.shared_nginx:
+            web_bindings = ["127.0.0.1:" + str(self.plan["ingress"]["loopbackPort"]) + ":8080"]
+        else:
+            web_bindings = (["80:80"] if self.http_mode == "direct" else []) + [str(self.https_port) + ":443"]
+        services["proxy"] = {"image": images["proxy"], "entrypoint": ["nginx", "-g", "daemon off;"], "restart": "unless-stopped", "networks": private, "mem_limit": "128m", "ports": web_bindings,
             "volumes": [str(self.config / "proxy") + ":/etc/nginx/conf.d:ro",
                         str(ROOT / "tls") + ":/run/certs:ro", str(ROOT / "challenge") + ":/var/www/certbot:ro"], "labels": common["labels"], "logging": common["logging"]}
-        if self.shared_nginx:
-            services["proxy"]["ports"] = ["127.0.0.1:" + str(self.plan["ingress"]["loopbackPort"]) + ":8080"]
         if "admin" in getattr(self, "options", {}):
             services["proxy"]["ports"].append(str(self.options["admin"]["httpsPort"]) + ":8081")
         services["postgres"] = {"image": images["postgres"], "restart": "unless-stopped", "env_file": [str(self.env_file)], "networks": private,
@@ -2262,10 +2390,11 @@ server {{
         run(["openssl", "x509", "-in", str(ROOT / "tls" / "fullchain.pem"), "-noout", "-checkend", "3600"], code="CERTIFICATE_INVALID")
 
     def phase_https(self):
-        if self.shared_nginx:
-            if not check_nginx_listeners():
-                fail("NGINX_SHARED_UNAVAILABLE")
-            self.publish_host_nginx(tls=False)
+        if self.http_mode != "direct":
+            if self.http_mode == "nginx":
+                if not check_nginx_listeners(http_only=not self.shared_nginx):
+                    fail("NGINX_SHARED_UNAVAILABLE")
+                self.publish_host_nginx(tls=False)
             self.verify_host_challenge()
         else:
             self.write_nginx(tls=False)
@@ -2277,11 +2406,11 @@ server {{
                      "--cert-name", self.options["domain"], "--keep-until-expiring", "--server", self.manifest["acmeDirectory"])
         self.copy_certificate()
         self.write_nginx(tls=True)
-        if self.shared_nginx:
+        if self.http_mode != "direct":
             self.compose("up", "-d", "--no-build", "--no-deps", "proxy")
         self.compose("exec", "-T", "proxy", "nginx", "-t", code="PROXY_FAILED")
         self.compose("exec", "-T", "proxy", "nginx", "-s", "reload", code="PROXY_FAILED")
-        if self.shared_nginx:
+        if self.http_mode == "nginx":
             self.publish_host_nginx(tls=True)
         service = "[Unit]\nDescription=Renew MeetSpace TLS certificates\nAfter=docker.service network-online.target\n[Service]\nType=oneshot\nUMask=0077\nExecStart=/usr/bin/python3 /opt/meetspace/installer/v1/runner.py renew " + self.directory.name + "\nStandardOutput=null\nStandardError=null\n"
         timer = "[Unit]\nDescription=MeetSpace TLS renewal schedule\n[Timer]\nOnCalendar=*-*-* 03,15:00:00\nRandomizedDelaySec=3600\nPersistent=true\n[Install]\nWantedBy=timers.target\n"
@@ -2300,7 +2429,7 @@ server {{
         self.wait_healthy(("api", "record-worker", "product-worker", "frontend"))
 
     def https_json(self, path):
-        request = urllib.request.Request("https://" + self.options["domain"] + path, headers={"User-Agent": "MeetSpace-Installer/1"})
+        request = urllib.request.Request(self.public_origin + path, headers={"User-Agent": "MeetSpace-Installer/1"})
         # Do not follow to a different host or silently downgrade HTTPS.
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, request, file, code, message, headers, new_url):
@@ -2319,7 +2448,7 @@ server {{
         context = ssl.create_default_context()
         for port, path, expected in ((self.options["admin"]["httpsPort"], "/", 200),
                                      (self.options["admin"]["httpsPort"], "/api/v1/admin/auth/me", 401),
-                                     (443, "/api/v1/admin/auth/me", 404)):
+                                     (self.https_port, "/api/v1/admin/auth/me", 404)):
             connection = http.client.HTTPSConnection(self.options["domain"], port, timeout=15, context=context)
             try:
                 raw = socket.create_connection(("127.0.0.1", port), timeout=15)
@@ -2360,11 +2489,11 @@ server {{
             if info.get("version") != self.manifest["version"] or info.get("commit") != self.manifest["commit"]:
                 fail("VERSION_MISMATCH")
         # A real TLS WebSocket upgrade without credentials must reach the API and be denied.
-        connection = http.client.HTTPSConnection(self.options["domain"], timeout=15, context=ssl.create_default_context())
+        connection = http.client.HTTPSConnection(self.options["domain"], self.https_port, timeout=15, context=ssl.create_default_context())
         try:
             connection.request("GET", "/api/v1/ws", headers={"Upgrade": "websocket", "Connection": "Upgrade",
                 "Sec-WebSocket-Key": base64.b64encode(secrets.token_bytes(16)).decode(), "Sec-WebSocket-Version": "13",
-                "Origin": "https://" + self.options["domain"]})
+                "Origin": self.public_origin})
             response = connection.getresponse()
             if response.status != 401:
                 fail("WSS_AUTH_READINESS")
@@ -2385,7 +2514,7 @@ server {{
                     "sourceLock": self.plan.get("sourceLock"), "releaseSha256": self.plan["releaseSha256"],
                     "images": images, "verifiedAt": int(time.time()), "profile": self.manifest["profile"],
                     "checks": ["service-health", "image-ids", "private-ports", "https-system-trust", "api-version", "frontend-version", "wss-unauthenticated-denied", "turn-tls", "turn-auth", "turn-private-peer-denied"],
-                    "externalCloudFirewallVerified": False, "mediaEndToEndVerified": False,
+                    "publicOrigin": self.public_origin, "externalCloudFirewallVerified": False, "mediaEndToEndVerified": False,
                     "publicCaIssuance": self.manifest["profile"] == "source-v1"}
         if "admin" in self.options:
             self.verify_administrator_https()
@@ -2414,6 +2543,9 @@ server {{
                     elif disk_free() < 2 * 1024 ** 3:
                         fail("DISK_SPACE")
                     state_write(self.directory, "running", phase, completed=completed)
+                    if phase == "docker" and self.http_mode == "external":
+                        # Check the operator's HTTP-01 route before installing packages or creating volumes.
+                        self.verify_host_challenge()
                     getattr(self, "phase_" + phase)()
                     completed.append(phase)
                     state_write(self.directory, "running", phase, completed=completed)

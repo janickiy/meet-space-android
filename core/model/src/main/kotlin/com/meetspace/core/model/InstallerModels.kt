@@ -45,7 +45,12 @@ data class InstallPlan(
     val imageArchiveSha256: String? = null,
     val imageArchiveBytes: Long? = null,
     val nginxProxyPort: Int? = null,
-)
+    val httpsPort: Int = 443,
+    val httpMode: String = "direct",
+    val owner443: String? = null,
+) {
+    val publicOrigin: String get() = "https://${options.domain}" + if (httpsPort == 443) "" else ":$httpsPort"
+}
 data class InstallTicket(val endpoint: SshEndpoint, val plan: InstallPlan, val jobId: String) {
     val planHash: String get() = plan.existingPlanHash ?: plan.hash
 }

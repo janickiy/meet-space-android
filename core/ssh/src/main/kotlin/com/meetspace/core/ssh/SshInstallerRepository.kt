@@ -35,6 +35,7 @@ internal class AndroidSshInstallerRepository(private val context: Context, priva
     private val bundle by lazy { testBundle ?: InstallerBundle(InstallerBundle.names.associateWith { name -> context.assets.open(name).use { it.readBytes() } }) }
     private val bundles by lazy {
         if (testBundle != null) InstallerBundles(bundle) else InstallerBundles(bundle, listOf(
+            InstallerBundle(InstallerBundle.names.associateWith { name -> context.assets.open("0.6.23/$name").use { it.readBytes() } }),
             InstallerBundle(InstallerBundle.names.associateWith { name -> context.assets.open("0.6.22/$name").use { it.readBytes() } }),
             InstallerBundle(InstallerBundle.names.associateWith { name -> context.assets.open("0.6.1-build46/$name").use { it.readBytes() } }),
             InstallerBundle(InstallerBundle.names.associateWith { name -> context.assets.open("0.6.1-build45/$name").use { it.readBytes() } }),
@@ -59,7 +60,7 @@ internal class AndroidSshInstallerRepository(private val context: Context, priva
 
     override suspend fun plan(endpoint: SshEndpoint, credentials: SshCredentials, options: InstallOptions, expectedHostKey: SshHostKey?): InstallPlan = installerOperation(credentials) {
         val result = request(endpoint, credentials, "plan", installerPlanRequest(options), expectedHostKey)
-        bundles.parse(result, allowHistorical = result.optional("existingJobId") != null)
+        bundles.parseRequestedPlan(result, options.domain)
     }
 
     override suspend fun apply(ticket: InstallTicket, credentials: SshCredentials, dockerConsent: Boolean, acmeConsent: Boolean, expectedHostKey: SshHostKey?, smtpPassword: ByteArray?, adminPassword: ByteArray?): InstallStatus = installerOperation(credentials, smtpPassword, adminPassword) {
@@ -128,6 +129,7 @@ internal fun installerPlanRequest(options: InstallOptions): JsonObject = buildJs
         put("acmeEmail", options.acmeEmail.trim())
         put("imageMode", options.imageMode.wire)
         put("allowSharedNginx", true)
+        put("allowAlternateHttps", true)
         if (options.imageMode == InstallImageMode.IMAGES) put("imageRelease", "latest")
         options.admin?.let { admin ->
             require(admin.isValid())
