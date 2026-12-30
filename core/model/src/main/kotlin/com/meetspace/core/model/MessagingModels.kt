@@ -14,6 +14,8 @@ data class ChatConversation(
     val lastMessageAt: Instant? = null, val lastMessageId: String? = null,
     val avatarVersion: String? = null,
     val lastSender: ChatPeer? = null,
+    val e2eeEnabled: Boolean = false,
+    val historyClearedThrough: Long = 0,
 ) {
     val title: String get() = if (type == "direct") peer?.displayName.orEmpty() else name
     val canManage: Boolean get() = type == "group" && myRole in setOf("owner", "admin")
@@ -22,7 +24,7 @@ data class ChatQuery(val search: String = "", val type: String? = null, val unre
     val cursor: String? = null, val limit: Int = 30)
 data class ChatPage<T>(val items: List<T>, val nextCursor: String? = null, val unreadCount: Long = 0)
 data class ChatAttachment(val id: String, val conversationId: String, val filename: String,
-    val mimeType: String, val size: Long, val status: String, val checksum: String = "", val messageId: String? = null)
+    val mimeType: String, val size: Long, val status: String, val checksum: String = "", val messageId: String? = null, val encrypted: Boolean = false)
 data class ChatContactProfile(val id: String, val displayName: String, val email: String, val bio: String)
 enum class ChatMaterialKind(val wireValue: String) { MEDIA("media"), FILE("file"), LINK("link") }
 data class ChatMaterial(val messageId: String, val attachment: ChatAttachment? = null, val link: URI? = null)

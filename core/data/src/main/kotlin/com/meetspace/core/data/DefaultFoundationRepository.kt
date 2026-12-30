@@ -28,13 +28,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.*
 
 /** Serial operations ensure that a completed switch cannot receive an older origin's result. */
 internal class DefaultFoundationRepository(
     private val preferences: ProfileStore,
     private val credentials: CredentialStore,
     private val api: MeetSpaceApi,
-) : FoundationRepository, MeetingsRepository, CallRepository, MessagingRepository, RecordingsRepository, MeetingChatRepository, DirectCallsRepository {
+    private val secureEngine: SecureEngine? = null,
+) : FoundationRepository, DeviceLinkRepository, MeetingsRepository, CallRepository, MessagingRepository, RecordingsRepository, MeetingChatRepository, DirectCallsRepository {
     private val mutex = Mutex()
     private val mutableState = MutableStateFlow(RepositoryState())
     override val state = mutableState.asStateFlow()
@@ -129,8 +131,22 @@ internal class DefaultFoundationRepository(
         recordingsApi.summary(it.scope.origin, it.token, conferenceId, recordingId)
     }
 
-    override suspend fun conversations(query: ChatQuery) = meetingOperation(true) { messagingApi.conversations(it.scope.origin, it.token, query) }
-    override suspend fun conversation(id: String) = meetingOperation(true) { messagingApi.conversation(it.scope.origin, it.token, id) }
+    private fun AuthContext.secureChat() = secureEngine?.let { SecureChat(it, api, messagingApi, scope, token) }
+
+    private fun AuthContext.observe(chat: ChatConversation): ChatConversation {
+        val pinned = secureEngine?.protected(scope, chat.id, chat.e2eeEnabled) ?: chat.e2eeEnabled
+        return if (pinned == chat.e2eeEnabled) chat else chat.copy(e2eeEnabled = true)
+    }
+
+    override suspend fun conversations(query: ChatQuery) = meetingOperation(true) { context ->
+        val page = messagingApi.conversations(context.scope.origin, context.token, query)
+        page.copy(items = page.items.map { context.observe(it) })
+    }
+    override suspend fun conversation(id: String) = meetingOperation(true) { context ->
+        val chat = context.observe(messagingApi.conversation(context.scope.origin, context.token, id))
+        if (chat.e2eeEnabled) context.secureChat()?.clearThrough(id, chat.historyClearedThrough)
+        chat
+    }
     override suspend fun contactProfile(id: String, userId: String) = meetingOperation(true) {
         messagingApi.contactProfile(it.scope.origin, it.token, id, userId)
     }
@@ -139,13 +155,13 @@ internal class DefaultFoundationRepository(
     }
     override suspend fun searchPeers(search: String) = meetingOperation(true) { messagingApi.peers(it.scope.origin, it.token, search) }
     override suspend fun createDirect(peerId: String) = meetingOperation(false) {
-        messagingApi.mutateConversation(it.scope.origin, it.token, listOf("conversations", "direct"), "POST", fields("userId" to inputId(peerId)))
+        it.observe(messagingApi.mutateConversation(it.scope.origin, it.token, listOf("conversations", "direct"), "POST", fields("userId" to inputId(peerId))))
     }
     override suspend fun createGroup(name: String, description: String, memberIds: List<String>, clientRequestId: String) = meetingOperation(false) {
         validateMembers(memberIds)
-        messagingApi.mutateConversation(it.scope.origin, it.token, listOf("conversations", "group"), "POST",
+        it.observe(messagingApi.mutateConversation(it.scope.origin, it.token, listOf("conversations", "group"), "POST",
             fields("name" to inputText(name, 50, true), "description" to inputText(description, 200, multiline = true),
-                "memberIds" to memberIds, "clientRequestId" to inputId(clientRequestId)))
+                "memberIds" to memberIds, "clientRequestId" to inputId(clientRequestId))))
     }
     override suspend fun updateGroup(id: String, name: String, description: String) = meetingOperation(false) {
         messagingApi.mutateConversation(it.scope.origin, it.token, path(id), "PATCH",
@@ -185,34 +201,44 @@ internal class DefaultFoundationRepository(
     override suspend fun setConversationNotifications(id: String, enabled: Boolean) = meetingOperation(false) {
         messagingApi.mutateConversation(it.scope.origin, it.token, path(id) + "preferences", "PATCH", fields("notificationsEnabled" to enabled), id)
     }
-    override suspend fun messages(id: String, cursor: String?) = meetingOperation(true) { messagingApi.messages(it.scope.origin, it.token, id, cursor) }
+    override suspend fun messages(id: String, cursor: String?) = meetingOperation(true) { messagingApi.messages(it.scope.origin, it.token, id, cursor, it.secureChat()) }
     override suspend fun searchMessages(id: String, query: String, cursor: String?) = meetingOperation(true) {
+        it.secureChat()?.requirePlain(id)
         val q = inputText(query, 200, true)
         messagingApi.messagePage(it.scope.origin, it.token, id, listOf("messages", "search"),
             mapOf("q" to q, "limit" to "20") + (cursor?.let { mapOf("before" to it) } ?: emptyMap()))
     }
     override suspend fun messageContext(id: String, messageId: String) = meetingOperation(true) {
-        messagingApi.messagePage(it.scope.origin, it.token, id, listOf("messages", inputId(messageId), "context"))
+        messagingApi.messagePage(it.scope.origin, it.token, id, listOf("messages", inputId(messageId), "context"), secure = it.secureChat())
     }
     override suspend fun messagePins(id: String, cursor: String?) = meetingOperation(true) {
-        messagingApi.messagePage(it.scope.origin, it.token, id, listOf("pins"), mapOf("limit" to "50") + (cursor?.let { mapOf("before" to it) } ?: emptyMap()))
+        messagingApi.messagePage(it.scope.origin, it.token, id, listOf("pins"), mapOf("limit" to "50") + (cursor?.let { mapOf("before" to it) } ?: emptyMap()), it.secureChat())
     }
     override suspend fun pinMessage(id: String, messageId: String, pinned: Boolean) { meetingOperation(false) {
         messagingApi.request(it.scope.origin, it.token, path(id) + listOf("pins", inputId(messageId)), if (pinned) "PUT" else "DELETE")
     } }
     override suspend fun clearConversation(id: String, hide: Boolean) { meetingOperation(false) {
-        messagingApi.request(it.scope.origin, it.token, path(id) + if (hide) "hide" else "clear-history", "POST")
+        val response = messagingApi.request(it.scope.origin, it.token, path(id) + if (hide) "hide" else "clear-history", "POST")
+        val chat = response["item"] as? JsonObject
+        if (chat != null && chat.id() != id) throw InvalidContract()
+        val cutoff = ((chat ?: response)["historyClearedThrough"] as? JsonPrimitive)?.longOrNull ?: 0L
+        if (cutoff > 0) it.secureChat()?.clearThrough(id, cutoff)
     } }
     override suspend fun sendMessage(id: String, input: ChatMessageInput) = meetingOperation(false) {
-        val body = MessagingApi.messagePayload(input)
-        messagingApi.mutateMessage(it.scope.origin, it.token, id, null, "POST", body).also { result ->
+        val secure = it.secureChat()
+        val message = if (secure != null && secure.enabled(id)) secure.send(id, input)
+            else messagingApi.mutateMessage(it.scope.origin, it.token, id, null, "POST", MessagingApi.messagePayload(input))
+        message.also { result ->
             if (result.clientRequestId != input.clientRequestId || result.senderId != it.scope.accountId) throw InvalidContract()
         }
     }
     override suspend fun editMessage(id: String, messageId: String, text: String) = meetingOperation(false) {
-        messagingApi.mutateMessage(it.scope.origin, it.token, id, messageId, "PATCH", fields("text" to inputText(text, 4000, multiline = true)))
+        val secure = it.secureChat()
+        if (secure != null && secure.enabled(id)) secure.edit(id, messageId, text)
+        else messagingApi.mutateMessage(it.scope.origin, it.token, id, messageId, "PATCH", fields("text" to inputText(text, 4000, multiline = true)))
     }
     override suspend fun forwardMessages(id: String, sourceId: String, messageIds: List<String>, clientRequestId: String) = meetingOperation(false) {
+        it.secureChat()?.let { chat -> chat.requirePlain(id); chat.requirePlain(sourceId) }
         messagingApi.forwardMessages(it.scope.origin, it.token, id, it.scope.accountId, sourceId, messageIds, clientRequestId)
     }
     override suspend fun deleteMessage(id: String, messageId: String) = meetingOperation(false) {
@@ -220,10 +246,13 @@ internal class DefaultFoundationRepository(
     }
     override suspend fun markConversationRead(id: String, messageId: String) = meetingOperation(false) { messagingApi.read(it.scope.origin, it.token, id, messageId) }
     override suspend fun uploadAttachment(id: String, filename: String, mimeType: String, bytes: ByteArray, clientRequestId: String) = meetingOperation(false) {
-        messagingApi.upload(it.scope.origin, it.token, id, filename, mimeType, bytes, clientRequestId)
+        val secure = it.secureChat()
+        if (secure != null && secure.enabled(id)) secure.upload(id, filename, mimeType, bytes, clientRequestId)
+        else messagingApi.upload(it.scope.origin, it.token, id, filename, mimeType, bytes, clientRequestId)
     }
     override suspend fun downloadAttachment(id: String, attachment: ChatAttachment) = meetingOperation(true) {
-        messagingApi.download(it.scope.origin, it.token, id, attachment)
+        if (attachment.encrypted) (it.secureChat() ?: secureFailure()).download(id, attachment)
+        else messagingApi.download(it.scope.origin, it.token, id, attachment)
     }
     override suspend fun folders() = meetingOperation(true) { messagingApi.folders(it.scope.origin, it.token) }
     override suspend fun foldersForMeeting(meetingId: String) = meetingOperation(true) {
@@ -288,6 +317,7 @@ internal class DefaultFoundationRepository(
 
     override suspend fun startDirectCall(targetUserId: String, clientRequestId: String, clientId: String): DirectCall = meetingOperation(false) { context ->
         if (targetUserId == context.scope.accountId) throw AppFailure(FailureKind.VALIDATION, "Выберите другого пользователя для звонка.")
+        checkDirectMediaSupport()
         scopedDirectCall(directCallsApi.start(context.scope.origin, context.token, targetUserId, clientRequestId, clientId), context)
             .also { if (it.callerUserId != context.scope.accountId) throw InvalidContract() }
     }
@@ -298,8 +328,15 @@ internal class DefaultFoundationRepository(
         scopedDirectCall(directCallsApi.read(context.scope.origin, context.token, id), context)
     }
     override suspend fun directCallAction(id: String, action: DirectCallAction, clientId: String): DirectCall = meetingOperation(false) { context ->
+        if (action == DirectCallAction.ACCEPT) checkDirectMediaSupport()
         scopedDirectCall(directCallsApi.action(context.scope.origin, context.token, id, action, clientId), context)
     }
+    private fun checkDirectMediaSupport() {
+        if (state.value.session?.capabilities?.directCallMediaE2ee == true) directMediaUnavailable()
+    }
+    private fun directMediaUnavailable(): Nothing = throw AppFailure(FailureKind.INCOMPATIBLE_SERVER,
+        "Для личных звонков со сквозным шифрованием откройте веб-версию MeetSpace.")
+
     private fun scopedDirectCall(call: DirectCall, context: AuthContext): DirectCall = call.also {
         if (context.scope.accountId !in setOf(it.callerUserId, it.calleeUserId)) throw InvalidContract()
     }
@@ -308,6 +345,17 @@ internal class DefaultFoundationRepository(
     override suspend fun openDirectCall(conferenceId: String, clientId: String): CallSignaling = openScopedCall(conferenceId, inputId(clientId))
     private suspend fun openScopedCall(conferenceId: String, clientId: String?): CallSignaling = sessionOperation(readOnly = true) { context ->
         if (runCatching { UUID.fromString(conferenceId).toString() }.getOrNull() != conferenceId) throw InvalidContract()
+        if (clientId != null) {
+            checkDirectMediaSupport()
+            // Earlier releases support E2EE rooms without advertising the capability.
+            // Only legacy servers without the policy route use ordinary direct media.
+            try {
+                messagingApi.request(context.scope.origin, context.token, listOf("conferences", conferenceId, "e2ee"))
+                directMediaUnavailable()
+            } catch (failure: HttpFailure) {
+                if (failure.statusCode != 404) throw failure
+            }
+        }
         val configuration = api.authenticatedRequest(context.scope.origin, listOf("webrtc", "config"), context.token)
         val response = messagingApi.request(context.scope.origin, context.token,
             listOf("conferences", conferenceId, "ws-ticket"), "POST", clientId?.let { fields("clientId" to it) })
@@ -631,9 +679,14 @@ internal class DefaultFoundationRepository(
             }
 
             val scope = profile.scope()
-            clearMemory()
             var cleanupFailed = false
             withContext(NonCancellable) {
+                if (scope != null && secureEngine != null) {
+                    try {
+                        secureEngine.call(scope.origin, scope.accountId, "eraseAccount", buildJsonObject {}) { throw InvalidContract() }
+                    } catch (_: Exception) { cleanupFailed = true }
+                }
+                clearMemory()
                 try { scope?.let { credentials.delete(it) } } catch (_: Exception) { cleanupFailed = true }
                 val remaining = state.value.profiles.filterNot { it.id == profile.id }
                 val nextId = remaining.firstOrNull { it.accountId != null }?.id ?: remaining.firstOrNull()?.id
@@ -745,37 +798,97 @@ internal class DefaultFoundationRepository(
         try {
             val signedIn = api.login(profile.origin, address, password, jar)
             if (expectedUserId != null && signedIn.user.id != expectedUserId) throw InvalidContract()
-            val candidate = AuthContext(SessionScope(profile.origin, signedIn.user.id), signedIn.token, jar)
-            val user = authenticatedGet(candidate) { api.me(profile.origin, candidate.token, jar) }
-            if (user.id != candidate.scope.accountId) throw InvalidContract()
-            val capabilities = authenticatedGet(candidate) { api.capabilities(profile.origin, candidate.token, jar) }
-            val stored = jar.stored()
-            val updatedProfile = profile.copy(accountId = user.id, accountEmail = user.email, accountName = user.displayLabel)
-            val otherProfiles = state.value.profiles.filterNot {
-                it.id == profile.id || it.origin == profile.origin && (it.accountId == user.id || it.accountId == null)
-            }
-            // Commit the credential and profile together; cancellation cannot leave half an identity.
-            withContext(NonCancellable) {
-                val previousCredential = credentials.read(candidate.scope)
-                try {
-                    if (stored != null) credentials.write(candidate.scope, stored) else credentials.delete(candidate.scope)
-                    persist(state.value.copy(
-                        profiles = otherProfiles + updatedProfile, selectedProfileId = profile.id, version = version ?: state.value.version,
-                        session = AccountSession(user, capabilities, stored != null),
-                    ), activate = candidate)
-                } catch (failure: Exception) {
-                    try {
-                        if (previousCredential != null) credentials.write(candidate.scope, previousCredential) else credentials.delete(candidate.scope)
-                    } catch (_: Exception) { throw storageFailure() }
-                    throw failure
-                }
-                profile.scope()?.takeIf { it != candidate.scope }?.let { credentials.delete(it) }
-            }
-            return user
+            return commitLogin(profile, signedIn, jar, version)
         } finally {
             if (active?.jar !== jar) jar.clear()
         }
     }
+
+    private suspend fun commitLogin(profile: ServerProfile, signedIn: LoginCredentials, jar: SessionCookieJar,
+        version: ServerVersion?): User {
+        val candidate = AuthContext(SessionScope(profile.origin, signedIn.user.id), signedIn.token, jar)
+        val user = authenticatedGet(candidate) { api.me(profile.origin, candidate.token, jar) }
+        if (user.id != candidate.scope.accountId) throw InvalidContract()
+        val capabilities = authenticatedGet(candidate) { api.capabilities(profile.origin, candidate.token, jar) }
+        val stored = jar.stored()
+        val updatedProfile = profile.copy(accountId = user.id, accountEmail = user.email, accountName = user.displayLabel)
+        val otherProfiles = state.value.profiles.filterNot {
+            it.id == profile.id || it.origin == profile.origin && (it.accountId == user.id || it.accountId == null)
+        }
+        // Commit the credential and profile together; cancellation cannot leave half an identity.
+        withContext(NonCancellable) {
+            val previousCredential = credentials.read(candidate.scope)
+            try {
+                if (stored != null) credentials.write(candidate.scope, stored) else credentials.delete(candidate.scope)
+                persist(state.value.copy(
+                    profiles = otherProfiles + updatedProfile, selectedProfileId = profile.id, version = version ?: state.value.version,
+                    session = AccountSession(user, capabilities, stored != null),
+                ), activate = candidate)
+            } catch (failure: Exception) {
+                try {
+                    if (previousCredential != null) credentials.write(candidate.scope, previousCredential) else credentials.delete(candidate.scope)
+                } catch (_: Exception) { throw storageFailure() }
+                throw failure
+            }
+            profile.scope()?.takeIf { it != candidate.scope }?.let { credentials.delete(it) }
+        }
+        return user
+    }
+
+    override suspend fun deviceAction(action: DeviceAction, origin: String, userId: String,
+        qr: String, fingerprint: String, code: String): DeviceLinkState {
+        if (ServerOrigin.normalize(origin) != origin) throw InvalidContract()
+        val args = buildJsonObject {
+            if (qr.isNotEmpty()) put("qr", qr)
+            if (fingerprint.isNotEmpty()) put("fingerprint", fingerprint)
+            if (code.isNotEmpty()) put("code", code)
+        }
+        val engine = secureEngine ?: secureFailure()
+        if (userId.isNotEmpty()) return meetingOperation(false) { context ->
+            if (context.scope != SessionScope(origin, userId) || state.value.session?.guestMeeting != null ||
+                action in setOf(DeviceAction.BEGIN, DeviceAction.PREVIEW, DeviceAction.FINISH)) throw InvalidContract()
+            if (action == DeviceAction.REQUEST) {
+                val trusted = if (qr.startsWith("$origin/login#ms-invite=")) null else origin
+                if (PairingLink.origin(qr, trusted) != origin) throw InvalidContract()
+            }
+            val result = engine.call(origin, userId, action.wire, args, SecureTransport(api, origin, userId, context.token)::exchange)
+            DeviceLinkState(result)
+        }
+        return withCurrentIdentity {
+            protect(isLogin = true) {
+                loadSettings()
+                if (active != null || state.value.session != null ||
+                    action !in setOf(DeviceAction.BEGIN, DeviceAction.PREVIEW, DeviceAction.FINISH, DeviceAction.CANCEL)) {
+                    throw AppFailure(FailureKind.CONFLICT, "Аккаунт изменился. Откройте QR-код заново.")
+                }
+                if (action == DeviceAction.BEGIN) {
+                    if (qr.isNotEmpty() && PairingLink.origin(qr) != origin) throw InvalidContract()
+                    api.version(origin)
+                }
+                val finish = action == DeviceAction.FINISH
+                val version = if (finish) api.version(origin) else null
+                val jar = if (finish) SessionCookieJar(origin) else null
+                val transport = SecureTransport(api, origin, "", loginJar = jar)
+                try {
+                    val result = engine.call(origin, "", action.wire, args, transport::exchange)
+                    if (!finish) return@protect DeviceLinkState(result)
+                    val account = transport.login ?: throw InvalidContract()
+                    if (jar == null || jar.stored() == null) throw InvalidContract()
+                    val candidates = state.value.profiles.filter { it.origin == origin && it.accountId != null }
+                    if (candidates.size >= MAX_ACCOUNTS_PER_SERVER && candidates.none { it.accountId == account.user.id }) {
+                        throw AppFailure(FailureKind.CONFLICT, "На этом сервере уже сохранено максимальное число аккаунтов.")
+                    }
+                    val profile = state.value.profiles.firstOrNull { it.origin == origin && it.accountId == account.user.id }
+                        ?: ServerProfile(UUID.randomUUID().toString(), origin)
+                    commitLogin(profile, account, jar, version)
+                    DeviceLinkState(buildJsonObject {})
+                } finally {
+                    if (jar != null && active?.jar !== jar) jar.clear()
+                }
+            }
+        }
+    }
+
 
     override suspend fun restore() = mutex.withLock {
         protect {
@@ -916,6 +1029,7 @@ internal class DefaultFoundationRepository(
         leases.forEach { it.close() }
         call.getAndSet(null)?.close()
         userEvents.getAndSet(null)?.close()
+        secureEngine?.reset()
         active?.token = ""
         active?.jar?.clear()
         active = null

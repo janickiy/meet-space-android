@@ -576,7 +576,19 @@ private fun PrejoinInfo(
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 44.dp) {
             val actionPadding = PaddingValues(horizontal = 19.dp, vertical = 10.dp)
             Column(Modifier.fillMaxWidth()) {
-                Button(connect, enabled = !joinPending, shape = RoundedCornerShape(12.dp),
+                val encryptedURL = state.encryptedMeetingURL
+                if (encryptedURL != null) {
+                    val uri = androidx.compose.ui.platform.LocalUriHandler.current
+                    var unavailable by remember(encryptedURL) { mutableStateOf(false) }
+                    Button(onClick = {
+                        try { uri.openUri(encryptedURL) }
+                        catch (_: IllegalArgumentException) { unavailable = true }
+                    }, shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("encrypted-meeting-browser")) {
+                        Text("Открыть в браузере")
+                    }
+                    if (unavailable) Text("Не удалось открыть браузер.", color = colors.error)
+                } else Button(connect, enabled = !joinPending, shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("call-connect"),
                     contentPadding = actionPadding) {
                     Text(if (failed) "Повторить подключение" else "Присоединиться", fontSize = 14.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold)

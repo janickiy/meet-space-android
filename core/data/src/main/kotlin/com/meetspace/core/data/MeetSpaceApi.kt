@@ -126,7 +126,7 @@ internal class MeetSpaceApi(
             response.capabilities.recordingModes.any { it.length > 64 || it.any(Char::isISOControl) }) throw InvalidContract()
         return response.capabilities.run {
             Capabilities(liveCaptions, transcription, aiSummary, semanticSearch, meetingAnalytics,
-                recordingModes, response.buildVersion)
+                recordingModes, response.buildVersion, directCallMediaE2ee)
         }
     }
 
@@ -226,7 +226,29 @@ internal class MeetSpaceApi(
         return GuestCredentials(response.accessToken, response.user.asGuest(conferenceId), conferenceId)
     }
 
-    private fun loginResponse(body: String): LoginCredentials {
+    /** Only the signed-in native transport can attach credentials. The isolated engine has no network. */
+    internal suspend fun e2eeRequest(origin: String, path: String, method: String, payload: String?,
+        token: String?, jar: CookieJar): Pair<Int, String> = withContext(Dispatchers.IO) {
+        val url = ServerOrigin.url(origin, "/api/v1$path")
+        if (url.encodedPath != "/api/v1" + path.substringBefore('?') || url.fragment != null) throw InvalidContract()
+        val body = if (method == "GET") null else (payload ?: "{}")
+            .toRequestBody("application/json; charset=utf-8".toMediaType()).singleAttempt()
+        val request = Request.Builder().url(url).header("Accept", "application/json")
+            .header("User-Agent", "MeetSpace-Android").header("Origin", origin)
+            .apply { token?.let { header("Authorization", "Bearer $it") } }
+            .method(method, body).build()
+        client(jar).newCall(request).awaitBody { response ->
+            if (response.code == 204) return@awaitBody 204 to "{}"
+            val content = response.body ?: throw InvalidContract()
+            if (content.contentType()?.subtype != "json") throw InvalidContract()
+            val source = content.source()
+            val max = 8L * 1024 * 1024
+            if (source.request(max + 1)) throw InvalidContract()
+            response.code to source.readUtf8()
+        }
+    }
+
+    internal fun loginResponse(body: String): LoginCredentials {
         val response = decode<LoginDto>(body)
         if (response.status != "success" || !response.tokenType.equals("Bearer", ignoreCase = true) ||
             response.expiresIn <= 0 || response.accessToken.isBlank() || response.accessToken.length > 16_384 ||
@@ -377,6 +399,7 @@ private data class CapabilitiesDto(
     val semanticSearch: Boolean = false,
     val meetingAnalytics: Boolean = false,
     val recordingModes: List<String>,
+    val directCallMediaE2ee: Boolean = false,
 )
 @Serializable
 private data class CapabilitiesResponse(

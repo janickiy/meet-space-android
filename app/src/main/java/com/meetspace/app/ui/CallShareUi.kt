@@ -177,8 +177,8 @@ internal fun rememberInvitationQr(link: String): BitMatrix? = key(link) {
 }
 
 @Composable
-internal fun InvitationQrCode(matrix: BitMatrix, modifier: Modifier) {
-    Canvas(modifier.semantics { contentDescription = "QR-код ссылки на встречу" }) {
+internal fun InvitationQrCode(matrix: BitMatrix, modifier: Modifier, description: String = "QR-код ссылки на встречу") {
+    Canvas(modifier.semantics { contentDescription = description }) {
         val module = floor(minOf(size.width, size.height) / matrix.width)
         if (module < 1f) return@Canvas
         val xOffset = floor((size.width - matrix.width * module) / 2f)

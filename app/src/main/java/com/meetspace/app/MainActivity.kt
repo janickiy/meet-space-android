@@ -118,6 +118,7 @@ class MainActivity : ComponentActivity() {
         if (intent.action == MessagingNotifications.OPEN_INBOX) openInbox.value = true
         setContent {
             val model: FoundationViewModel = viewModel(factory = FoundationViewModel.Factory(repository, meetSpace.pushController::beforeIdentityChange))
+            val state = model.state.collectAsStateWithLifecycle().value
             val recordingsModel: RecordingsViewModel = viewModel(factory = RecordingsViewModel.Factory(repository, meetSpace.meetingsRepository, meetSpace.recordingsRepository))
             val recordingsVisibility = remember(recordingsModel) {
                 recordingsModel.state.map { it.visible }.distinctUntilChanged()
@@ -128,6 +129,10 @@ class MainActivity : ComponentActivity() {
             val messagingModel: MessagingViewModel = viewModel(factory = MessagingViewModel.Factory(
                 repository, meetSpace.messagingRepository, meetSpace.outgoingMessageStore, meetSpace.hiddenChatMessages,
             ))
+            val session = state.repository.session
+            val selected = state.repository.selectedProfile
+            if (session != null && session.guestMeeting == null && selected != null)
+                com.meetspace.app.ui.MaintainDevice(selected.origin, session.user.id, messagingModel::refresh)
             val meetingsModel: MeetingsViewModel = viewModel(factory = MeetingsViewModel.Factory(
                 repository, meetSpace.meetingsRepository, meetSpace.messagingRepository, messagingModel::refreshFolders,
             ))
@@ -172,7 +177,6 @@ class MainActivity : ComponentActivity() {
                     try { awaitCancellation() } finally { callDiscussion.foreground(false) }
                 }
             }
-            val state = model.state.collectAsStateWithLifecycle().value
             when (state.screen) {
                 FoundationScreen.LOGIN, FoundationScreen.REGISTER, FoundationScreen.INSTALLER -> ProtectCredentialScreen()
                 else -> Unit

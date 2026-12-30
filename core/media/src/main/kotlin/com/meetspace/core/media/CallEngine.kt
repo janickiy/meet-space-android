@@ -24,6 +24,12 @@ import kotlinx.serialization.json.*
 import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
 
+// Build the link from the authenticated origin, never an invite URL returned by a peer.
+internal fun encryptedMeetingURL(origin: String, id: String): String? = runCatching {
+    require(UUID.fromString(id).toString() == id)
+    ServerOrigin.normalize(origin) + "/meetings/$id/join"
+}.getOrNull()
+
 /** All PeerConnection mutations and SDP transactions run through one bounded actor, never the UI thread. */
 class CallEngine(
     context: Context,
@@ -227,7 +233,17 @@ class CallEngine(
         if (state.value.visible) return@enqueue
         if (meeting.status != "active") return@enqueue
         mutable.value = CallState(CallPhase.PREJOIN, meeting.id, meeting.title, status = "Перед входом")
+        if (meeting.mediaE2ee) protectedMeeting(meeting.id)
     } }
+    // This WebRTC SDK cannot install the MeetSpace SFrame transforms. Do not start
+    // capture, obtain an RTC ticket or send media.join for a protected room.
+    private fun protectedMeeting(id: String) {
+        fail("В этой встрече используется сквозное шифрование. Присоединитесь в браузере с подключённого устройства.")
+        val origin = (repository as? FoundationRepository)?.state?.value?.selectedProfile?.origin ?: return
+        val link = encryptedMeetingURL(origin, id) ?: return
+        mutable.value = state.value.copy(encryptedMeetingURL = link)
+    }
+
     /** Local, explicitly selected camera preview only. No meeting REST, ticket or SFU publication. */
     fun prepareDirectPreview(callId: String, title: String, microphone: Boolean = false, camera: Boolean = false) {
         val intent = callIntent.get(); val devices = deviceIntent.get(); enqueueDirect(callId) {
@@ -283,6 +299,7 @@ class CallEngine(
         mutable.value = state.value.copy(phase = CallPhase.CONNECTING, status = "Проверяем допуск…", error = null)
         val conference = meetings.conference(state.value.conferenceId)
         if (conference.status != "active") { fail("Встреча ещё не началась или уже завершена."); return@enqueueForCall }
+        if (conference.mediaE2ee) { protectedMeeting(conference.id); return@enqueueForCall }
         val member = meetings.membership(conference.id)
         val admitted = if (member?.canParticipate == true) member else meetings.joinMeeting(conference.id)
         membershipEntered = true

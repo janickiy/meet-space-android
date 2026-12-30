@@ -48,6 +48,7 @@ object FoundationRepositoryFactory {
             preferences = AndroidProfileStore(application),
             credentials = KeystoreCredentialStore(application),
             api = MeetSpaceApi(),
+            secureEngine = AndroidSecureEngine(application),
         )
     }
 }

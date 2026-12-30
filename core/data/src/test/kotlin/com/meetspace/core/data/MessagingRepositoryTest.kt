@@ -7,7 +7,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -474,6 +474,80 @@ class MessagingRepositoryTest {
         server.enqueue(MockResponse().setResponseCode(204)); repository.revokePushDevice(OTHER)
         assertEquals("DELETE", take().method)
     }
+
+    @Test fun encryptedChatDoesNotFallbackOrLeakSensitiveSearchAndFiles() = runBlocking {
+        var pinned = false
+        var operation = ""
+        val engine = object : SecureEngine {
+            override fun reset() = Unit
+            override fun protected(scope: SessionScope, id: String, enabled: Boolean): Boolean {
+                if (enabled) pinned = true
+                return pinned
+            }
+            override suspend fun call(origin: String, userId: String, op: String, args: JsonObject, http: EngineHttp): JsonObject {
+                operation = op
+                assertEquals(USER, userId); assertEquals(CHAT, args.string("conversation"))
+                throw AppFailure(FailureKind.CONFLICT, "Нет устройства")
+            }
+        }
+        repository = DefaultFoundationRepository(MessagingProfiles(), MessagingCredentials(), MeetSpaceApi(client), engine)
+        login()
+        server.enqueue(json(item(conversation().dropLast(1) + ""","e2eeEnabled":true}""")))
+        assertFailure(FailureKind.CONFLICT) { repository.sendMessage(CHAT, ChatMessageInput(REQUEST, "Секрет")) }
+        assertEquals("/api/v1/conversations/$CHAT", take().path)
+        assertEquals("send", operation)
+        assertTrue(pinned)
+        assertFailure(FailureKind.FORBIDDEN) { repository.searchMessages(CHAT, "Секрет") }
+        val count = server.requestCount
+        assertFailure(FailureKind.CONFLICT) { repository.sendMessage(CHAT, ChatMessageInput(REQUEST, "Секрет")) }
+        assertEquals(count, server.requestCount)
+        val pending = attachment("pending").replace("a.txt","encrypted.bin")
+            .replace("text/plain","application/octet-stream").replace("\"size\":5","\"size\":21")
+        server.enqueue(json("""{"item":$pending,"uploadUrl":"/api/v1/conversations/$CHAT/attachments/$FILE/content"}"""))
+        assertFailure(FailureKind.CONFLICT) { repository.uploadAttachment(CHAT, "Секрет.txt", "text/plain", "12345".toByteArray(), REQUEST) }
+        val init = take().body.readUtf8()
+        assertTrue(init.contains("encrypted.bin") && init.contains("\"size\":21"))
+        assertFalse(init.contains("Секрет") || init.contains("12345"))
+        assertEquals(count + 1, server.requestCount)
+    }
+
+    @Test fun qrSessionIsAdoptedOnlyAfterTheEngineConfirmsLogin() = runBlocking {
+        var verified = false
+        val engine = object : SecureEngine {
+            override fun reset() = Unit
+            override suspend fun call(origin: String, userId: String, op: String, args: JsonObject, http: EngineHttp): JsonObject {
+                assertEquals("finish", op); assertTrue(userId.isEmpty())
+                val result = http(buildJsonObject {
+                    put("method","POST"); put("origin",origin); put("userId",userId)
+                    put("path","/auth/qr/finish"); put("public",true); put("body",buildJsonObject {})
+                })
+                if (!verified) throw AppFailure(FailureKind.FORBIDDEN, "Подтверждение не удалось.")
+                return result.getValue("body").jsonObject
+            }
+        }
+        val credentials = MessagingCredentials()
+        repository = DefaultFoundationRepository(MessagingProfiles(), credentials, MeetSpaceApi(client), engine)
+        fun finish() {
+            server.enqueue(json("""{"version":"dev","commit":"unknown","buildTime":"unknown"}"""))
+            server.enqueue(json("""{"status":"success","accessToken":"access","tokenType":"Bearer","expiresIn":3600,"user":{"id":"$USER","email":"test@example.com","displayName":"Test"}}""")
+                .addHeader("Set-Cookie", "$SESSION_COOKIE=cookie; Path=$AUTH_PATH; Secure; HttpOnly; Max-Age=3600"))
+        }
+        finish()
+        assertFailure(FailureKind.FORBIDDEN) { repository.deviceAction(DeviceAction.FINISH, origin) }
+        assertNull(repository.state.value.session)
+        assertNull(credentials.read(SessionScope(origin, USER)))
+        take(); val first = take()
+        assertEquals(origin, first.getHeader("Origin")); assertNull(first.getHeader("Authorization")); assertNull(first.getHeader("Cookie"))
+        verified = true
+        finish()
+        server.enqueue(json("""{"status":"success","user":{"id":"$USER","email":"test@example.com","displayName":"Test","isAdmin":false}}"""))
+        server.enqueue(json("""{"status":"success","buildVersion":"dev","capabilities":{"recordingModes":[]}}"""))
+        repository.deviceAction(DeviceAction.FINISH, origin)
+        assertEquals(USER, repository.state.value.session?.user?.id)
+        assertEquals(origin, repository.state.value.selectedProfile?.origin)
+        assertNotNull(credentials.read(SessionScope(origin, USER)))
+    }
+
 
     private fun tlsServer() = MockWebServer().apply { useHttps(certificates.sslSocketFactory(), false); start() }
     private suspend fun login() {

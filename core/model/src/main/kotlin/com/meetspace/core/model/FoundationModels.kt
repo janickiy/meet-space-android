@@ -39,6 +39,7 @@ data class Capabilities(
     val meetingAnalytics: Boolean = false,
     val recordingModes: List<String> = emptyList(),
     val buildVersion: String = "",
+    val directCallMediaE2ee: Boolean = false,
 )
 
 data class AccountSession(

@@ -2,7 +2,11 @@ plugins { alias(libs.plugins.android.library); alias(libs.plugins.kotlin.android
 android {
     namespace = "com.meetspace.core.data"
     compileSdk = 36
-    defaultConfig { minSdk = 26 }
+    defaultConfig {
+        minSdk = 26
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    sourceSets["androidTest"].assets.srcDir(rootProject.file("app/src/main/assets"))
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }
 kotlin { jvmToolchain(17) }
@@ -29,6 +33,8 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.coroutines)
     implementation(libs.serialization.json)
+    androidTestImplementation(libs.android.test.junit)
+    androidTestImplementation(libs.android.test.runner)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)

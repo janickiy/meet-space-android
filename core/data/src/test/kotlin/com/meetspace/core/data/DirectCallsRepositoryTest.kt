@@ -123,6 +123,7 @@ class DirectCallsRepositoryTest {
     }
     @Test fun `direct media ticket carries endpoint binding while ordinary meeting tickets stay unchanged`() = runBlocking {
         login()
+        server.enqueue(MockResponse().setResponseCode(404)) // legacy server without a media policy route
         server.enqueue(response("""{"iceServers":[],"iceTransportPolicy":"all"}"""))
         server.enqueue(response("""{"ticket":"${"a".repeat(43)}"}"""))
         server.enqueue(MockResponse().setHeader("Sec-WebSocket-Protocol", "go-recorder.v1").withWebSocketUpgrade(object : WebSocketListener() {
@@ -132,6 +133,7 @@ class DirectCallsRepositoryTest {
         val signaling = repository.openDirectCall(CONFERENCE, CLIENT)
         try {
             assertEquals("fixture", withTimeout(5_000) { signaling.messages.receive() })
+            assertEquals("/api/v1/conferences/$CONFERENCE/e2ee", take().path)
             assertEquals("/api/v1/webrtc/config", take().path)
             val ticket = take()
             assertEquals("/api/v1/conferences/$CONFERENCE/ws-ticket", ticket.path)
@@ -141,12 +143,31 @@ class DirectCallsRepositoryTest {
         } finally { signaling.close() }
     }
 
-    private suspend fun login() {
+    @Test fun `encrypted direct calls never ring accept or obtain native RTC credentials`() = runBlocking {
+        login(encrypted = true)
+        val count = server.requestCount
+        assertEquals(FailureKind.INCOMPATIBLE_SERVER, failure { repository.startDirectCall(CALLEE, REQUEST, CLIENT) }.kind)
+        assertEquals(FailureKind.INCOMPATIBLE_SERVER, failure { repository.directCallAction(CALL, DirectCallAction.ACCEPT, CLIENT) }.kind)
+        assertEquals(FailureKind.INCOMPATIBLE_SERVER, failure { repository.openDirectCall(CONFERENCE, CLIENT) }.kind)
+        assertEquals(count, server.requestCount)
+    }
+
+    @Test fun `accepted calls check policy before ICE on servers without a capability flag`() = runBlocking {
+        login()
+        val count = server.requestCount
+        server.enqueue(response("""{"enabled":true}"""))
+        assertEquals(FailureKind.INCOMPATIBLE_SERVER, failure { repository.openDirectCall(CONFERENCE, CLIENT) }.kind)
+        assertEquals("/api/v1/conferences/$CONFERENCE/e2ee", take().path)
+        assertEquals(count + 1, server.requestCount)
+    }
+
+    private suspend fun login(encrypted: Boolean = false) {
         server.enqueue(response("""{"version":"dev","commit":"unknown","buildTime":"unknown"}"""))
         repository.addServer(server.url("/").toString().removeSuffix("/"))
         server.enqueue(loginResponse())
         server.enqueue(response("""{"status":"success","user":{"id":"$CALLER","email":"test@example.com","displayName":"Caller","isAdmin":false}}"""))
-        server.enqueue(response("""{"status":"success","buildVersion":"dev","capabilities":{"liveCaptions":false,"transcription":false,"aiSummary":false,"semanticSearch":false,"meetingAnalytics":false,"recordingModes":["composite"]}}"""))
+        val policy = if (encrypted) "\"directCallMediaE2ee\":true," else ""
+        server.enqueue(response("""{"status":"success","buildVersion":"dev","capabilities":{${policy}"liveCaptions":false,"transcription":false,"aiSummary":false,"semanticSearch":false,"meetingAnalytics":false,"recordingModes":["composite"]}}"""))
         repository.login("test@example.com", "synthetic"); repeat(4) { take() }
     }
     private fun loginResponse(token: String = "access") = response("""{"status":"success","accessToken":"$token","tokenType":"Bearer","expiresIn":3600,"user":{"id":"$CALLER","email":"test@example.com","displayName":"Caller"}}""")

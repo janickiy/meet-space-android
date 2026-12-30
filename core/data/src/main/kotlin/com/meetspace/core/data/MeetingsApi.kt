@@ -193,6 +193,7 @@ private fun invalidInput(): Nothing = throw AppFailure(FailureKind.VALIDATION, "
     val status: String, val createdAt: String, val updatedAt: String, val startedAt: String? = null,
     val finishedAt: String? = null, val scheduledAt: String? = null, val plannedDurationMin: Int? = null,
     val waitingRoomEnabled: Boolean = false, val participantCount: Int? = null,
+    val mediaE2ee: Boolean = false,
 ) {
     fun model(origin: String): Meeting {
         wireId(id); wireId(ownerId); safeText(title, 800); safeText(status, 64)
@@ -208,7 +209,7 @@ private fun invalidInput(): Nothing = throw AppFailure(FailureKind.VALIDATION, "
         } catch (_: AppFailure) { throw InvalidContract() }
         return Meeting(id, ownerId, title, inviteCode, inviteUrl, status, instant(createdAt), instant(updatedAt),
             startedAt?.let(::instant), finishedAt?.let(::instant), scheduledAt?.let(::instant),
-            plannedDurationMin, waitingRoomEnabled, participantCount)
+            plannedDurationMin, waitingRoomEnabled, participantCount, mediaE2ee)
     }
 }
 @Serializable private data class ParticipantDto(

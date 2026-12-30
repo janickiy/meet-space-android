@@ -302,10 +302,26 @@ class RecordingsRepositoryTest {
         assertFailure(FailureKind.INVALID_RESPONSE) { repository.recordingTranscript(CONFERENCE, RECORD) }
     }
 
+    private fun ordinaryMeeting() = server.enqueue(json(item(libraryMeeting())))
+    private fun checkMeetingRead() {
+        val request = take()
+        assertEquals("GET", request.method)
+        assertEquals("/api/v1/conferences/$CONFERENCE", request.path)
+    }
+    @Test fun `encrypted meetings cannot be recorded by the server`() = runBlocking {
+        login()
+        val count = server.requestCount
+        server.enqueue(json(item(libraryMeeting().dropLast(1) + ""","mediaE2ee":true}""")))
+        assertFailure(FailureKind.INCOMPATIBLE_SERVER) { repository.startRecording(CONFERENCE) }
+        checkMeetingRead()
+        assertEquals(count + 1, server.requestCount)
+    }
+
     @Test fun `start and stop use meeting routes and preserve transitional state and requester`() = runBlocking {
-        login(); server.enqueue(json(item(controlCard("starting"))).setResponseCode(202))
+        login(); ordinaryMeeting(); server.enqueue(json(item(controlCard("starting"))).setResponseCode(202))
         val starting = repository.startRecording(CONFERENCE)
         assertEquals("starting", starting.status); assertEquals(USER, starting.requestedBy)
+        checkMeetingRead()
         val start = take()
         assertEquals("POST", start.method); assertEquals("/api/v1/conferences/$CONFERENCE/recordings", start.path)
         assertEquals("""{"mode":"composite"}""", start.body.readUtf8())
@@ -321,8 +337,8 @@ class RecordingsRepositoryTest {
         login()
         for (bad in listOf(controlCard("starting").replace(CONFERENCE, OTHER),
             controlCard("starting").replace(USER, OTHER), controlCard("starting").replace("composite", "audio_only"))) {
-            server.enqueue(json(item(bad)))
-            assertFailure(FailureKind.INVALID_RESPONSE) { repository.startRecording(CONFERENCE) }; take()
+            ordinaryMeeting(); server.enqueue(json(item(bad)))
+            assertFailure(FailureKind.INVALID_RESPONSE) { repository.startRecording(CONFERENCE) }; checkMeetingRead(); take()
         }
         server.enqueue(json(item(controlCard("stopping").replace(RECORD, OTHER))))
         assertFailure(FailureKind.INVALID_RESPONSE) { repository.stopRecording(CONFERENCE, RECORD) }; take()
@@ -331,33 +347,36 @@ class RecordingsRepositoryTest {
     }
 
     @Test fun `active recording conflict and stop permission denial remain explicit failures`() = runBlocking {
-        login()
+        login(); ordinaryMeeting()
         server.enqueue(MockResponse().setResponseCode(409))
-        assertFailure(FailureKind.CONFLICT) { repository.startRecording(CONFERENCE) }; take()
+        assertFailure(FailureKind.CONFLICT) { repository.startRecording(CONFERENCE) }; checkMeetingRead(); take()
         server.enqueue(MockResponse().setResponseCode(403))
         assertFailure(FailureKind.FORBIDDEN) { repository.stopRecording(CONFERENCE, RECORD) }; take()
         assertNotNull(repository.state.value.session)
-        assertEquals(6, server.requestCount)
+        assertEquals(7, server.requestCount)
     }
 
     @Test fun `lost recording start acknowledgement is not replayed and can be reconciled with list`() = runBlocking {
-        login(); server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        login(); ordinaryMeeting(); server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
         assertFailure(FailureKind.NETWORK) { repository.startRecording(CONFERENCE) }
-        assertEquals("POST", take().method); assertEquals(5, server.requestCount)
+        checkMeetingRead()
+        assertEquals("POST", take().method); assertEquals(6, server.requestCount)
         server.enqueue(json("""{"status":"success","items":[${controlCard("recording") }]}"""))
         assertEquals(RECORD, repository.recordings(CONFERENCE).items.single().id)
-        assertEquals("GET", take().method); assertEquals(6, server.requestCount)
+        assertEquals("GET", take().method); assertEquals(7, server.requestCount)
     }
 
     @Test fun `recording start 401 refreshes identity but requires explicit action before another POST`() = runBlocking {
-        login(); server.enqueue(MockResponse().setResponseCode(401))
+        login(); ordinaryMeeting(); server.enqueue(MockResponse().setResponseCode(401))
         server.enqueue(json("""{"status":"success","accessToken":"fresh","tokenType":"Bearer","expiresIn":3600,"user":{"id":"$USER","email":"test@example.com","displayName":"Test"}}""")
             .addHeader("Set-Cookie", "$SESSION_COOKIE=rotated; Path=$AUTH_PATH; Secure; HttpOnly; Max-Age=3600"))
         assertFailure(FailureKind.CONFLICT) { repository.startRecording(CONFERENCE) }
+        checkMeetingRead()
         assertEquals("POST", take().method); assertEquals("/api/v1/auth/refresh", take().path)
-        assertEquals(6, server.requestCount)
-        server.enqueue(json(item(controlCard("starting"))))
+        assertEquals(7, server.requestCount)
+        ordinaryMeeting(); server.enqueue(json(item(controlCard("starting"))))
         repository.startRecording(CONFERENCE)
+        checkMeetingRead()
         assertEquals("Bearer fresh", take().getHeader("Authorization"))
     }
 

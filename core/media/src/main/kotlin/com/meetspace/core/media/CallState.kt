@@ -23,6 +23,7 @@ data class CallState(
     // Events invalidate REST projections; untrusted socket message bodies never enter the UI.
     val discussionRevision: Long = 0, val recordingRevision: Long = 0,
     val directCallId: String? = null,
+    val encryptedMeetingURL: String? = null,
     val activeSpeakerIds: Set<String> = emptySet(),
     /** Fresh microphone RMS (0..1), separate from the longer-lived speaker highlight. */
     val microphoneLevels: Map<String, Float> = emptyMap(),

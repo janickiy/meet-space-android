@@ -386,6 +386,7 @@ private fun Welcome(expanded: Boolean, busy: Boolean, onNavigate: (FoundationScr
         ChoiceCard("Развернуть свой сервер", "Создать пространство на своём VPS", OnboardingIcons.Server, compact = !wide || narrowTablet, enabled = !busy, modifier = Modifier.testTag("welcome-installer")) {
             onNavigate(FoundationScreen.INSTALLER)
         }
+        DeviceLoginButton("", !busy)
         Spacer(Modifier.height(if (wide) 26.dp else if (smallPhone) 20.dp else 23.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(if (wide) 20.dp else 21.dp, Alignment.CenterHorizontally),
             verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -511,6 +512,7 @@ private fun Login(state: FoundationUiState, onLogin: (String, String) -> Unit, o
     Column(Modifier.testTag("login"), verticalArrangement = Arrangement.spacedBy(20.dp)) {
         IntroHeading("02 / ВХОД В ПРОСТРАНСТВО", "С возвращением.", "Ваша команда уже здесь.")
         OnboardingServerPill(profile?.origin.orEmpty(), !state.busy) { onNavigate(FoundationScreen.CONNECT) }
+        DeviceLoginButton(profile?.origin.orEmpty(), !state.busy)
         RegistrationTextField("Электронная почта", "you@company.ru", "email", email, { email = it }, state.busy, false, remember { FocusRequester() },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next), labelGap = 9.dp)
         RegistrationTextField("Пароль", "Введите пароль", "password", password, { password = it }, state.busy, false, remember { FocusRequester() },

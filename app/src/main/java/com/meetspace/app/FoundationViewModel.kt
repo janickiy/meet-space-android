@@ -28,7 +28,8 @@ class FoundationViewModel(private val repository: FoundationRepository,
             repository.state.collect { snapshot -> mutableState.update {
                 val expired = it.screen == FoundationScreen.WORKSPACE && it.repository.session != null && snapshot.session == null
                 it.copy(repository = snapshot,
-                    screen = if (expired) destination(snapshot) else it.screen,
+                    screen = if (expired || (!it.busy && it.repository.session == null && snapshot.session != null))
+                        destination(snapshot) else it.screen,
                     error = if (expired && !it.busy) "Сессия истекла. Войдите снова." else it.error,
                 )
             } }

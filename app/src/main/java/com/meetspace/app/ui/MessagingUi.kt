@@ -545,6 +545,8 @@ private fun ConversationDetail(state: MessagingUiState, actions: MessagingAction
                             lineHeight = if (showBack) 15.sp else 17.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
+                if (conversation?.e2eeEnabled == true) Icon(Icons.Outlined.Lock, "Сквозное шифрование",
+                    Modifier.size(18.dp).testTag("encrypted-thread"), tint = MaterialTheme.colorScheme.primary)
                 if (onStartCall != null && conversation?.type == "direct") IconButton(onClick = onStartCall, enabled = !state.busy,
                     modifier = Modifier.size(actionWidth, if (showBack) 48.dp else 44.dp)
                         .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(13.dp)).testTag("conversation-call")) {

@@ -14,6 +14,9 @@ internal class RecordingCard(val recording: Recording, val urls: Map<String, Htt
 internal class RecordingsApi(private val api: MeetSpaceApi) {
     suspend fun start(origin: String, token: String, cid: String, mode: String): Recording {
         if (mode !in setOf("composite", "audio_only", "individual_tracks", "screen_focus")) input()
+        // A protected conference can only be recorded by a participating E2EE client.
+        if (MeetingsApi(api).conference(origin, token, inputId(cid)).mediaE2ee)
+            throw AppFailure(FailureKind.INCOMPATIBLE_SERVER, "Для записи встречи со сквозным шифрованием откройте веб-версию MeetSpace.")
         val body = request(origin, token, path(cid), method = "POST", payload = buildJsonObject { put("mode", mode) }.toString())
         return card(body["item"]?.obj() ?: invalid(), origin, cid).recording.also {
             if (it.mode != mode) invalid()

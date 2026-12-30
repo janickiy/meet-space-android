@@ -60,6 +60,7 @@ private enum class AccountSection(val title: String, val hint: String, val icon:
     PROFILE("Профиль", "Имя и данные аккаунта", Icons.Outlined.PersonOutline),
     ACCOUNTS("Аккаунты", "Добавление и переключение", Icons.Outlined.People),
     ADD_ACCOUNT("Добавить аккаунт", "", Icons.Outlined.PersonAdd),
+    ENCRYPTION("Сквозное шифрование", "Подключение по QR-коду", Icons.Outlined.Lock),
     AUDIO("Аудио", "Микрофон, динамик и звук", Icons.Outlined.MicNone),
     VIDEO("Видео", "Камера и участники", Icons.Outlined.Videocam),
     NOTIFICATIONS("Уведомления", "События и каналы доставки", Icons.Outlined.NotificationsNone),
@@ -204,6 +205,7 @@ fun ProfileWorkspace(
                                     { section = AccountSection.ADD_ACCOUNT }, { deleteAccountDialog = true })
                                 AccountSection.ADD_ACCOUNT -> AccountAddPanel(origin, wide, busy, registeredAccountEmail, onAddAccount,
                                     { section = AccountSection.ACCOUNTS })
+                                AccountSection.ENCRYPTION -> key(origin, user?.id) { DeviceEncryptionPanel(origin, user?.id.orEmpty()) }
                                 AccountSection.AUDIO -> AccountAudioPanel(settings, settingsActions, wide)
                                 AccountSection.VIDEO -> AccountVideoPanel(name, settings, settingsActions, wide, videoColumns)
                                 AccountSection.NOTIFICATIONS -> key(origin, user?.id) {

@@ -66,15 +66,17 @@ internal class MessagingApi(private val api: MeetSpaceApi) {
         request(origin, token, path(id) + "members").items(100).map {
             ChatMember(it.id(), it.text("displayName", 100), it.text("role", 30), it.optionalBool("online"), it.optionalId("avatarVersion"))
         }
-    suspend fun messages(origin: String, token: String, id: String, cursor: String?): MessagePage {
+    suspend fun messages(origin: String, token: String, id: String, cursor: String?, secure: SecureChat? = null): MessagePage {
         val body = request(origin, token, path(id) + "messages", query = pageQuery(cursor, 30))
-        val items = body.items(30).map { message(it, id) }
+        val raw = body.items(30)
+        val items = (secure?.restore(id, raw) ?: raw).map { message(it, id, secure != null) }
         distinct(items.map { it.id })
         return MessagePage(items, body.cursor(), body.count("unreadCount"), body.optionalId("lastReadMessageId"))
     }
-    suspend fun messagePage(origin: String, token: String, id: String, suffix: List<String>, query: Map<String, String> = emptyMap()): ChatPage<ChatMessage> {
+    suspend fun messagePage(origin: String, token: String, id: String, suffix: List<String>, query: Map<String, String> = emptyMap(), secure: SecureChat? = null): ChatPage<ChatMessage> {
         val body = request(origin, token, path(id) + suffix, query = query)
-        val items = body.items(100).map { message(it, id) }
+        val raw = body.items(100)
+        val items = (secure?.restore(id, raw) ?: raw).map { message(it, id, secure != null) }
         distinct(items.map { it.id })
         return ChatPage(items, body.cursor())
     }
@@ -111,14 +113,18 @@ internal class MessagingApi(private val api: MeetSpaceApi) {
         return ChatReadState(item.count("unreadCount"), item.optionalId("lastReadMessageId"))
     }
     suspend fun upload(origin: String, token: String, id: String, filename: String, mimeType: String,
-        bytes: ByteArray, requestId: String): ChatAttachment {
-        val (name, expectedMime) = fileInput(filename, mimeType, bytes.size)
+        plain: ByteArray, requestId: String, seal: (suspend (String) -> ByteArray)? = null): ChatAttachment {
+        val (name, expectedMime) = if (seal == null) fileInput(filename, mimeType, plain.size)
+            else "encrypted.bin" to "application/octet-stream"
+        val expectedSize = plain.size + if (seal != null) 16 else 0
         val init = request(origin, token, path(id) + listOf("attachments", "init"), "POST",
-            fields("clientRequestId" to inputId(requestId), "filename" to name, "mimeType" to expectedMime, "size" to bytes.size))
+            fields("clientRequestId" to inputId(requestId), "filename" to name, "mimeType" to expectedMime, "size" to expectedSize))
         val pending = attachment(init.item(), id)
         val target = path(id) + listOf("attachments", pending.id, "content")
         // Never use an untrusted server URL as an upload destination.
         if (init.text("uploadUrl", 1000) != "/api/v1/" + target.joinToString("/")) throw InvalidContract()
+        if (pending.filename != name || pending.mimeType != expectedMime || pending.size != expectedSize.toLong()) throw InvalidContract()
+        val bytes = seal?.invoke(pending.id) ?: plain
         val digest = sha256(bytes)
         fun checkFile(file: ChatAttachment) {
             if (file.id != pending.id || file.messageId != null || file.size != bytes.size.toLong() ||
@@ -305,22 +311,24 @@ internal class MessagingApi(private val api: MeetSpaceApi) {
             return ChatConversation(o.id(), type, peer, o.optionalText("name", 200).orEmpty(),
                 o.optionalText("description", 800).orEmpty(), o.optionalText("myRole", 30).orEmpty(), count.toInt(),
                 o.text("preview", 16000), o.count("unreadCount"), o.bool("notificationsEnabled"),
-                o.instant("createdAt"), o.instant("updatedAt"), o.optionalInstant("lastMessageAt"), o.optionalId("lastMessageId"), o.optionalId("avatarVersion"), lastSender)
+                o.instant("createdAt"), o.instant("updatedAt"), o.optionalInstant("lastMessageAt"), o.optionalId("lastMessageId"), o.optionalId("avatarVersion"), lastSender,
+                o.optionalBool("e2eeEnabled") ?: false, o.count("historyClearedThrough", 0))
         }
-        fun attachment(o: JsonObject, scope: String): ChatAttachment {
+        fun attachment(o: JsonObject, scope: String, encrypted: Boolean = false): ChatAttachment {
             same(o.id("conversationId"), scope)
             val size = o.count("size")
             if (size !in 1..MAX_FILE_BYTES.toLong()) throw InvalidContract()
             val checksum = o.optionalText("checksum", 64).orEmpty()
             if (checksum.isNotEmpty() && !checksum.matches(Regex("[a-f0-9]{64}"))) throw InvalidContract()
             return ChatAttachment(o.id(), scope, o.text("filename", 720), o.text("mimeType", 200), size,
-                o.text("status", 30), checksum, o.optionalId("messageId"))
+                o.text("status", 30), checksum, o.optionalId("messageId"), encrypted)
         }
-        fun message(o: JsonObject, scope: String): ChatMessage {
+        fun message(o: JsonObject, scope: String, restored: Boolean = false): ChatMessage {
             same(o.id("conversationId"), scope)
             val raw = o["attachments"]
             val attachments = when (raw) { null, JsonNull -> emptyList(); is JsonArray -> raw.map {
-                attachment(it as? JsonObject ?: throw InvalidContract(), scope) }; else -> throw InvalidContract() }
+                attachment(it as? JsonObject ?: throw InvalidContract(), scope,
+                    restored && o["ciphertext"] is JsonPrimitive && it["encryptedFile"] is JsonObject) }; else -> throw InvalidContract() }
             if (attachments.size > 5) throw InvalidContract()
             val reply = (o["replyPreview"] as? JsonObject)?.let { ChatReply(it.id(), it.text("text", 16000),
                 it.text("senderName", 400), it.bool("deleted")) }

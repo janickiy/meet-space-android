@@ -31,6 +31,7 @@ data class Meeting(
     val plannedDurationMin: Int? = null,
     val waitingRoomEnabled: Boolean = false,
     val participantCount: Int? = null,
+    val mediaE2ee: Boolean = false,
 ) {
     val isClosed: Boolean get() = status == "finished" || status == "cancelled"
     val isKnownStatus: Boolean get() = status in setOf("created", "scheduled", "active", "finished", "cancelled")
