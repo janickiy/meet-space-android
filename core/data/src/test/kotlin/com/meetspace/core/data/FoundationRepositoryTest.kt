@@ -5,6 +5,7 @@ import com.meetspace.core.model.FailureKind
 import com.meetspace.core.model.ProfileBioValidation
 import com.meetspace.core.model.ServerProfile
 import com.meetspace.core.model.ThemeMode
+import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -14,11 +15,17 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.After
@@ -433,6 +440,78 @@ class FoundationRepositoryTest {
         assertFalse(error.message.contains("private"))
         assertEquals(3, server.requestCount)
         assertNull(repository.state.value.session)
+    }
+
+    @Test fun `QR start recovers a dropped version probe on a fresh connection`() = runBlocking {
+        server.protocols = listOf(Protocol.HTTP_1_1)
+        val engine = object : SecureEngine {
+            override fun reset() = Unit
+            override suspend fun call(origin: String, userId: String, op: String, args: JsonObject, http: EngineHttp): JsonObject {
+                assertEquals("begin", op)
+                val result = http(qrStartRequest(origin, userId))
+                assertEquals(JsonPrimitive(201), result["status"])
+                return buildJsonObject { put("qr", "test-qr") }
+            }
+        }
+        repository = DefaultFoundationRepository(preferences, credentials, api, engine)
+        enqueueVersion()
+        repository.addServer(origin)
+        assertEquals(0, take().sequenceNumber)
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        enqueueVersion()
+        server.enqueue(json("{}", 201))
+
+        assertEquals("test-qr", repository.deviceAction(DeviceAction.BEGIN, origin).qr)
+        val probes = listOf(take(), take())
+        assertEquals(listOf(1, 0), probes.map { it.sequenceNumber })
+        for (request in probes) {
+            assertEquals("GET", request.method)
+            assertEquals("/version", request.path)
+            assertNull(request.getHeader("Authorization"))
+            assertNull(request.getHeader("Cookie"))
+        }
+        val start = take()
+        assertEquals("POST", start.method)
+        assertEquals("/api/v1/auth/qr/start", start.path)
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test fun `initial version probe stops after two dropped connections`() = runBlocking {
+        // MockWebServer listens on one loopback address. Keep the second attempt on
+        // that listener even if localhost also resolves to another address family.
+        val client = OkHttpClient.Builder()
+            .sslSocketFactory(clientCertificates.sslSocketFactory(), clientCertificates.trustManager)
+            .dns(object : Dns {
+                override fun lookup(hostname: String) = listOf(InetAddress.getByName(hostname))
+            })
+            .callTimeout(5, TimeUnit.SECONDS).build()
+        repository = DefaultFoundationRepository(preferences, credentials, MeetSpaceApi(client))
+        server.protocols = listOf(Protocol.HTTP_1_1)
+        repeat(2) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)) }
+        enqueueVersion()
+        assertEquals(FailureKind.NETWORK, failure { repository.addServer(origin) }.kind)
+        assertEquals(2, server.requestCount)
+        assertTrue(preferences.value.profiles.isEmpty())
+    }
+
+    @Test fun `cancelling the server check never starts a second request`() = runBlocking {
+        server.enqueue(json(VERSION).setHeadersDelay(2, TimeUnit.SECONDS))
+        enqueueVersion()
+        val probe = async { repository.addServer(origin) }
+        withContext(Dispatchers.IO) { assertEquals("/version", take().path) }
+        withTimeout(1_000) { probe.cancelAndJoin() }
+        assertEquals(1, server.requestCount)
+        assertTrue(preferences.value.profiles.isEmpty())
+    }
+
+    @Test fun `losing the QR start response does not create another session`() = runBlocking {
+        server.protocols = listOf(Protocol.HTTP_1_1)
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        server.enqueue(json("{}", 201))
+        val result = SecureTransport(api, origin, "").exchange(qrStartRequest(origin, ""))
+        assertEquals(JsonPrimitive(0), result["status"])
+        assertEquals("/api/v1/auth/qr/start", take().path)
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun `unknown commit permits basic auth and remains visible`() = runBlocking {
@@ -1016,6 +1095,13 @@ class FoundationRepositoryTest {
     }
     private fun profileBody(name: String, bio: String) =
         """{"status":"success","user":{"id":"user-a","email":"test@example.com","displayName":${JsonPrimitive(name)},"isAdmin":false,"bio":${JsonPrimitive(bio)}}}"""
+    private fun qrStartRequest(origin: String, userId: String) = buildJsonObject {
+        put("origin", origin)
+        put("userId", userId)
+        put("public", true)
+        put("method", "POST")
+        put("path", "/auth/qr/start")
+    }
     private fun enqueueVersion() { server.enqueue(json(VERSION)) }
     private fun enqueueMe() { server.enqueue(json(ME)) }
     private fun enqueueCapabilities() { server.enqueue(json(CAPABILITIES)) }

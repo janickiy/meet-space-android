@@ -5,10 +5,14 @@ import com.meetspace.core.model.ProfileBioValidation
 import com.meetspace.core.model.ServerVersion
 import com.meetspace.core.model.User
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ProtocolException
 import java.time.Instant
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -17,6 +21,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.CookieJar
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -89,8 +94,25 @@ internal class MeetSpaceApi(
         .cookieJar(jar).followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).cache(null).build()
 
+    private suspend fun probeVersion(origin: String): String = withContext(Dispatchers.IO) {
+        val request = jsonRequest(origin, "/version").build()
+        val client = client(CookieJar.NO_COOKIES)
+        val call = client.newCall(request)
+        try {
+            call.awaitJsonBody()
+        } catch (failure: IOException) {
+            if (call.isCanceled() || failure is InterruptedIOException || failure is SSLException ||
+                failure is ProtocolException) throw failure
+            ensureActive()
+            // A proxy can close an idle socket while the login screen is open. Retry only
+            // this public GET on a fresh connection, leaving other sessions' sockets alone.
+            val fresh = client.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
+            fresh.newCall(request).awaitJsonBody()
+        }
+    }
+
     suspend fun version(origin: String): ServerVersion {
-        val response = decode<VersionDto>(get(origin, "/version", null, CookieJar.NO_COOKIES))
+        val response = decode<VersionDto>(probeVersion(origin))
         if (!response.version.matches(Regex("[A-Za-z0-9][A-Za-z0-9._+\\-]{0,63}")) ||
             !(response.commit == "unknown" || response.commit.matches(Regex("(?:[a-f0-9]{40}|[a-f0-9]{64})"))) ||
             !(response.buildTime == "unknown" || runCatching { Instant.parse(response.buildTime) }.isSuccess)) {
@@ -262,11 +284,13 @@ internal class MeetSpaceApi(
     private suspend fun post(origin: String, path: String, body: String, token: String?, jar: CookieJar, expectedStatus: Int? = null): String =
         execute(origin, path, token, jar, body, expectedStatus)
 
+    private fun jsonRequest(origin: String, path: String) = Request.Builder().url(ServerOrigin.url(origin, path))
+        .header("Accept", "application/json")
+        .header("User-Agent", "MeetSpace-Android/0.3.0-beta")
+
     private suspend fun execute(origin: String, path: String, token: String?, jar: CookieJar, payload: String?, expectedStatus: Int? = null): String =
         withContext(Dispatchers.IO) {
-            val request = Request.Builder().url(ServerOrigin.url(origin, path))
-                .header("Accept", "application/json")
-                .header("User-Agent", "MeetSpace-Android/0.3.0-beta")
+            val request = jsonRequest(origin, path)
             token?.let { request.header("Authorization", "Bearer $it") }
             payload?.let { request.post(it.toRequestBody("application/json; charset=utf-8".toMediaType()).singleAttempt()) }
             client(jar).newCall(request.build()).awaitJsonBody(expectedStatus = expectedStatus)
